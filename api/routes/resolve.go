@@ -29,7 +29,7 @@ func ResolveURL(c fiber.Ctx) error{
 
 	_ = rInr.Incr(database.Ctx, "counter")
 
-	// return c.Redirect().Status(fiber.StatusMovedPermanently).To(value) // StatusMovedPermanently - 301 
+	// return c.Redirect().Status(fiber.StatusMovedPermanently).To(value) // StatusMovedPermanently - 301
 	return c.Redirect().Status(301).To(value)
 
 }

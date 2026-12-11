@@ -6,7 +6,9 @@ import (
 	"shorten-url/api/database"
 	"shorten-url/api/helpers"
 	"strconv"
+	"strings"
 	"time"
+
 	"github.com/google/uuid"
 
 	"github.com/go-redis/redis/v8"
@@ -40,7 +42,11 @@ func ShortenURL(c fiber.Ctx) error {
 	val, err := r2.Get(database.Ctx, c.IP()).Result()
 	if err == redis.Nil {
 		_ = r2.Set(database.Ctx, c.IP(), os.Getenv("API_QUOTA"), 30*60*time.Second).Err()
-	} else { 	// if we found an IP in database we decrementing API_QUOTA by 1
+	} else if err != nil { // now if service couldn't connect to db we're sendind the error
+	 	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+			"error":"cannot connect to database",
+		})
+	}else { 	// if we found an IP in database we decrementing API_QUOTA by 1
 				// and if API_QUOTA less than 0 then we return Rate limit exceeded error
 		valInt, _ := strconv.Atoi(val)
 		if valInt <= 0 {
@@ -53,14 +59,14 @@ func ShortenURL(c fiber.Ctx) error {
 	}
 
 	// enforce https, ssl
-	if body.URL != "" {
+	if body.URL != ""{
 		body.URL = helpers.EnforceHTTP(body.URL)
 	}
-		
-	
+
+
 	// check if the input is an actual url
 	u, err := url.ParseRequestURI(body.URL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || !strings.Contains(u.Host, "."){
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid url"})
 	}
 
@@ -88,17 +94,33 @@ func ShortenURL(c fiber.Ctx) error {
 		})
 	}
 
-	if body.Expiry == 0 {
+	if body.Expiry <= 0 {
 		body.Expiry = 24
 	}
-	err = r.Set(database.Ctx, id, body.URL, body.Expiry * time.Hour).Err()
+	err = r.Set(database.Ctx, id, body.URL, body.Expiry * 3600*time.Second).Err()
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": "Unable to connect to server",
 		})
 	}
 
+	resp := response{
+		URL: 				body.URL,
+		CustomShort: 		body.CustomShort,
+		Expiry: 			body.Expiry,
+		XRateRemaining: 	10,
+		XRateLimitReset: 	30,
+	}
 
 	r2.Decr(database.Ctx, c.IP())
 
+	val, _ = r2.Get(database.Ctx, c.IP()).Result()
+	resp.XRateRemaining, _ = strconv.Atoi(val)
+
+	ttl, _ := r2.TTL(database.Ctx, c.IP()).Result()
+	resp.XRateLimitReset = ttl / time.Nanosecond / time.Minute
+
+	resp.CustomShort = os.Getenv("DOMAIN") + "/" + id
+
+	return c.Status(fiber.StatusOK).JSON(resp)
 }

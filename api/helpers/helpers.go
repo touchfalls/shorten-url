@@ -6,7 +6,7 @@ import (
 )
 
 func EnforceHTTP(url string) string {
-	if url[:4] != "http" {
+	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url,"https://"){
 		return "http://" + url
 	}
 	return url
