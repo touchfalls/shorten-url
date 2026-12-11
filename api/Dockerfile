@@ -1,26 +1,24 @@
-FROM golang:alpine as builder
-
-RUN mkdir /build
-
-ADD . /build/
+FROM golang:alpine AS builder
 
 WORKDIR /build
 
-RUN go build -o main .
+COPY go.mod go.sum ./
+RUN go mod download
 
-#stage 2
+COPY api ./api
+RUN CGO_ENABLED=0 go build -o main ./api
 
+# stage 2
 FROM alpine
 
 RUN adduser -S -D -H -h /app appuser
 
-USER adduser
+WORKDIR /app
 
-COPY . /app
+COPY --from=builder /build/main ./
+COPY api/.env ./.env
 
-COPY --from=builder /build/main /app/
-
-WORKDIR /app/
+USER appuser
 
 EXPOSE 3000
 

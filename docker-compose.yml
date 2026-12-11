@@ -1,0 +1,15 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    ports:
+      - "3000:3000"
+    depends_on:
+      - db
+  db:
+    build: db
+    ports:
+      - "6379:6379"
+    volumes:
+      - ./data:/data
