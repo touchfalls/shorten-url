@@ -5,6 +5,12 @@ services:
       dockerfile: api/Dockerfile
     ports:
       - "3000:3000"
+    environment:
+      DB_ADDR: "${DB_ADDR:-db:6379}"
+      DB_PASS: "${DB_PASS:-}"
+      APP_PORT: "${APP_PORT:-:3000}"
+      DOMAIN: "${DOMAIN:-localhost:3000}"
+      API_QUOTA: "${API_QUOTA:-10}"
     depends_on:
       - db
   db:

@@ -16,7 +16,6 @@ RUN adduser -S -D -H -h /app appuser
 WORKDIR /app
 
 COPY --from=builder /build/main ./
-COPY api/.env ./.env
 
 USER appuser
 
