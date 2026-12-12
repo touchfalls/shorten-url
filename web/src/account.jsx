@@ -20,6 +20,16 @@ function Dashboard({ getToken }) {
   const [revision, setRevision] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [copyStatus, setCopyStatus] = useState(null)
+
+  async function copyLink(link) {
+    try {
+      await navigator.clipboard.writeText(`${window.location.origin}/${link.alias}`)
+      setCopyStatus({ id: link.id, message: 'Скопировано' })
+    } catch {
+      setCopyStatus({ id: link.id, message: 'Не удалось скопировать. Выделите адрес и скопируйте вручную.' })
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController()
@@ -82,12 +92,16 @@ function Dashboard({ getToken }) {
               {data.links.map((link) => (
                 <li key={link.id}>
                   <div>
-                    {link.active ? <a href={'/' + link.alias}>/{link.alias}</a> : <strong>/{link.alias}</strong>}
+                    {link.active
+                      ? <a href={'/' + link.alias}>{window.location.origin}/{link.alias}</a>
+                      : <strong>{window.location.origin}/{link.alias}</strong>}
                     <p className="link-target">{link.url}</p>
                     <p className="link-date">
                       {link.active ? 'Действует до ' : 'Истекла '}
                       <time dateTime={link.expires_at}>{dateFormat.format(new Date(link.expires_at))}</time>
                     </p>
+                    {link.active && <button type="button" className="text-button" onClick={() => copyLink(link)} aria-label={`Копировать ссылку ${link.alias}`}>Копировать</button>}
+                    {copyStatus?.id === link.id && <p role="status" className="copy-feedback">{copyStatus.message}</p>}
                   </div>
                   <span className="link-count">Переходы <strong>{countFormat.format(link.clicks)}</strong></span>
                 </li>

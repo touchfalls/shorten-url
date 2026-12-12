@@ -80,7 +80,7 @@ services:
   tunnel:
     profiles: [public]
     image: cloudflare/cloudflared:latest
-    command: ["tunnel", "--no-autoupdate", "run", "--token-file", "/run/secrets/tunnel_token"]
+    command: ["tunnel", "--no-autoupdate", "--protocol", "http2", "run", "--token-file", "/run/secrets/tunnel_token"]
     secrets: [tunnel_token]
     depends_on:
       api:
