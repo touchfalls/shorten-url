@@ -43,42 +43,40 @@ func ShortenURL(c fiber.Ctx) error {
 	if err == redis.Nil {
 		_ = r2.Set(database.Ctx, c.IP(), os.Getenv("API_QUOTA"), 30*60*time.Second).Err()
 	} else if err != nil { // now if service couldn't connect to db we're sendind the error
-	 	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error":"cannot connect to database",
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+			"error": "cannot connect to database",
 		})
-	}else { 	// if we found an IP in database we decrementing API_QUOTA by 1
-				// and if API_QUOTA less than 0 then we return Rate limit exceeded error
+	} else { // if we found an IP in database we decrementing API_QUOTA by 1
+		// and if API_QUOTA less than 0 then we return Rate limit exceeded error
 		valInt, _ := strconv.Atoi(val)
 		if valInt <= 0 {
 			limit, _ := r2.TTL(database.Ctx, c.IP()).Result()
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
-				"error":"Rate limit exceeded",
+				"error":            "Rate limit exceeded",
 				"rate_limit_reset": limit / time.Nanosecond / time.Minute,
 			})
 		}
 	}
 
 	// enforce https, ssl
-	if body.URL != ""{
+	if body.URL != "" {
 		body.URL = helpers.EnforceHTTP(body.URL)
 	}
 
-
 	// check if the input is an actual url
 	u, err := url.ParseRequestURI(body.URL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || !strings.Contains(u.Host, "."){
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || !strings.Contains(u.Host, ".") {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid url"})
 	}
 
 	// check for domain error
 
-	if !helpers.RemoveDomainError(body.URL){
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error":"you can't hack system"})
+	if !helpers.RemoveDomainError(body.URL) {
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "you can't hack system"})
 	}
 
-
 	var id string // variable to find a CustomShort url from an user
-	if body.CustomShort == ""{
+	if body.CustomShort == "" {
 		id = uuid.New().String()[:6]
 	} else {
 		id = body.CustomShort
@@ -90,14 +88,14 @@ func ShortenURL(c fiber.Ctx) error {
 	val, _ = r.Get(database.Ctx, id).Result()
 	if val != "" {
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
-			"error":"URL custom short is already in use",
+			"error": "URL custom short is already in use",
 		})
 	}
 
 	if body.Expiry <= 0 {
 		body.Expiry = 24
 	}
-	err = r.Set(database.Ctx, id, body.URL, body.Expiry * 3600*time.Second).Err()
+	err = r.Set(database.Ctx, id, body.URL, body.Expiry*3600*time.Second).Err()
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": "Unable to connect to server",
@@ -105,11 +103,11 @@ func ShortenURL(c fiber.Ctx) error {
 	}
 
 	resp := response{
-		URL: 				body.URL,
-		CustomShort: 		body.CustomShort,
-		Expiry: 			body.Expiry,
-		XRateRemaining: 	10,
-		XRateLimitReset: 	30,
+		URL:             body.URL,
+		CustomShort:     body.CustomShort,
+		Expiry:          body.Expiry,
+		XRateRemaining:  10,
+		XRateLimitReset: 30,
 	}
 
 	r2.Decr(database.Ctx, c.IP())
