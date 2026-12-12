@@ -8,6 +8,10 @@
     "build": "vite build"
   },
   "dependencies": {
+    "@clerk/localizations": "^4.29.5",
+    "@clerk/react": "^6.22.1",
+    "@fontsource-variable/montserrat": "^5.3.1",
+    "@fontsource/instrument-serif": "^5.3.1",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },

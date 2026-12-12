@@ -2,16 +2,19 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"log"
 	"mime"
+	"net/url"
 	"os"
 	"shorten-url/api/database"
 	"shorten-url/api/routes"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/basicauth"
@@ -20,19 +23,29 @@ import (
 	"github.com/joho/godotenv"
 )
 
-func setupRoutes(app *fiber.App, handler routes.Handler, domain, user, password string, hosted bool) {
-	home := func(c fiber.Ctx) error {
-		c.Set(fiber.HeaderCacheControl, "no-store")
-		return c.SendFile("web/dist/index.html")
-	}
+func home(c fiber.Ctx) error {
+	c.Set(fiber.HeaderCacheControl, "no-store")
+	return c.SendFile("web/dist/index.html")
+}
 
+func setupShell(app *fiber.App, key string) {
+	app.Get("/_curlz/config", func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "no-store")
+		return c.JSON(fiber.Map{"publishable_key": key})
+	})
+	app.Get("/_curlz/health", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	app.Get("/_curlz/assets/*", static.New("web/dist/assets"))
+}
+
+func setupRoutes(app *fiber.App, handler routes.Handler, domain, user, password string, hosted bool) {
+	setupShell(app, "")
 	if user == "" {
 		app.Get("/", home)
 		app.Post("/api/v1", handler.ShortenURL)
 	} else {
 		digest := sha256.Sum256([]byte(password))
 		auth := basicauth.New(basicauth.Config{
-			Realm: "Curlz",
+			Realm: "curly",
 			Users: map[string]string{user: hex.EncodeToString(digest[:])},
 		})
 		app.Get("/", auth, home)
@@ -50,8 +63,15 @@ func setupRoutes(app *fiber.App, handler routes.Handler, domain, user, password 
 		})
 	}
 
-	app.Get("/_curlz/health", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
-	app.Get("/_curlz/assets/*", static.New("web/dist/assets"))
+	app.Get("/:url", handler.ResolveURL)
+}
+
+func setupAccounts(app *fiber.App, handler routes.AccountHandler, key string, auth fiber.Handler) {
+	setupShell(app, key)
+	app.Get("/", home)
+	app.Get("/_curlz/links", home)
+	app.Post("/api/v1", auth, handler.ShortenURL)
+	app.Get("/api/v1/links", auth, handler.Dashboard)
 	app.Get("/:url", handler.ResolveURL)
 }
 
@@ -59,19 +79,55 @@ func run() error {
 	_ = godotenv.Load()
 	domain := cmp.Or(os.Getenv("DOMAIN"), "localhost:3000")
 	quota := cmp.Or(os.Getenv("API_QUOTA"), "10")
-	if count, err := strconv.Atoi(quota); err != nil || count <= 0 {
+	count, err := strconv.Atoi(quota)
+	if err != nil || count <= 0 {
 		return errors.New("API_QUOTA must be a positive integer")
+	}
+
+	app := fiber.New()
+	app.Use(logger.New())
+	port := cmp.Or(os.Getenv("APP_PORT"), ":"+cmp.Or(os.Getenv("PORT"), "3000"))
+	hosted := os.Getenv("RENDER") == "true" || os.Getenv("FLY_APP_NAME") != ""
+	publishableKey := os.Getenv("CLERK_PUBLISHABLE_KEY")
+	databaseURL := os.Getenv("DATABASE_URL")
+	if hosted || publishableKey != "" || databaseURL != "" {
+		if publishableKey == "" || databaseURL == "" {
+			return errors.New("accounts require CLERK_PUBLISHABLE_KEY and DATABASE_URL")
+		}
+		if hosted && (os.Getenv("DOMAIN") == "" || !strings.HasPrefix(publishableKey, "pk_live_")) {
+			return errors.New("production accounts require DOMAIN and a live Clerk publishable key")
+		}
+		if hosted {
+			dsn, err := url.Parse(databaseURL)
+			if err != nil || (dsn.Scheme != "postgres" && dsn.Scheme != "postgresql") ||
+				dsn.Query().Get("sslmode") != "verify-full" {
+				return errors.New("production DATABASE_URL must use sslmode=verify-full")
+			}
+		}
+		issuer, err := clerkIssuer(publishableKey)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		store, err := database.OpenAccounts(ctx, databaseURL)
+		cancel()
+		if err != nil {
+			return err
+		}
+		defer store.Close()
+		origin := "https://" + domain
+		if !hosted {
+			origin = cmp.Or(os.Getenv("CLERK_ORIGIN"), "http://"+domain)
+		}
+		setupAccounts(app, routes.NewAccountHandler(store, domain, count), publishableKey, clerkAuth(issuer, origin))
+		return app.Listen(port)
 	}
 
 	user := os.Getenv("CURLZ_USERNAME")
 	password := os.Getenv("CURLZ_PASSWORD")
-	hosted := os.Getenv("RENDER") == "true"
 	redisURL := os.Getenv("REDIS_URL")
-	if (user == "") != (password == "") || (hosted && user == "") {
+	if (user == "") != (password == "") {
 		return errors.New("CURLZ_USERNAME and CURLZ_PASSWORD must both be set when authentication is enabled")
-	}
-	if hosted && (os.Getenv("DOMAIN") == "" || !strings.HasPrefix(redisURL, "rediss://")) {
-		return errors.New("Render requires DOMAIN and a TLS REDIS_URL")
 	}
 
 	store, err := database.Open(redisURL)
@@ -80,10 +136,7 @@ func run() error {
 	}
 	defer store.Close()
 
-	app := fiber.New()
-	app.Use(logger.New())
-	setupRoutes(app, routes.New(store, domain, quota, user), domain, user, password, hosted)
-	port := cmp.Or(os.Getenv("APP_PORT"), ":"+cmp.Or(os.Getenv("PORT"), "3000"))
+	setupRoutes(app, routes.New(store, domain, quota, user), domain, user, password, false)
 	return app.Listen(port)
 }
 

@@ -11,9 +11,7 @@ services:
     envVars:
       - key: DOMAIN
         value: go.curlz.xyz
-      - key: CURLZ_USERNAME
-        value: owner
-      - key: CURLZ_PASSWORD
-        generateValue: true
-      - key: REDIS_URL
+      - key: CLERK_PUBLISHABLE_KEY
+        sync: false
+      - key: DATABASE_URL
         sync: false

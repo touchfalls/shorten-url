@@ -45,10 +45,10 @@ type response struct {
 	XRateLimitReset time.Duration `json:"rate_limit_reset"`
 }
 
-func (h Handler) ShortenURL(c fiber.Ctx) error {
+func readShortenRequest(c fiber.Ctx, domain string) (request, *fiber.Error) {
 	var body request
 	if err := c.Bind().Body(&body); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "cannot parse json"})
+		return body, fiber.NewError(fiber.StatusBadRequest, "cannot parse json")
 	}
 
 	body.URL = strings.TrimSpace(body.URL)
@@ -58,24 +58,31 @@ func (h Handler) ShortenURL(c fiber.Ctx) error {
 
 	u, err := url.Parse(body.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !strings.Contains(u.Hostname(), ".") {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid url"})
+		return body, fiber.NewError(fiber.StatusBadRequest, "invalid url")
 	}
 
-	if !helpers.RemoveDomainError(body.URL, h.domain) {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "you can't hack system"})
+	if !helpers.RemoveDomainError(body.URL, domain) {
+		return body, fiber.NewError(fiber.StatusServiceUnavailable, "you can't hack system")
 	}
 
-	id := body.CustomShort
-	if id != "" && !shortName.MatchString(id) {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid short"})
+	if body.CustomShort != "" && !shortName.MatchString(body.CustomShort) {
+		return body, fiber.NewError(fiber.StatusBadRequest, "invalid short")
 	}
 	if body.Expiry <= 0 {
 		body.Expiry = 24
 	}
 	if body.Expiry > math.MaxInt64/time.Hour {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid expiry"})
+		return body, fiber.NewError(fiber.StatusBadRequest, "invalid expiry")
 	}
+	return body, nil
+}
 
+func (h Handler) ShortenURL(c fiber.Ctx) error {
+	body, validation := readShortenRequest(c, h.domain)
+	if validation != nil {
+		return c.Status(validation.Code).JSON(fiber.Map{"error": validation.Message})
+	}
+	id := body.CustomShort
 	ctx := c.Context()
 	quotaKey := h.store.QuotaKey(cmp.Or(h.owner, c.IP()))
 	stats := h.store.Stats

@@ -5,6 +5,9 @@ export default defineConfig(({ command }) => ({
   base: command === 'build' ? '/_curlz/' : '/',
   plugins: [react()],
   server: {
-    proxy: { '/api/v1': 'http://localhost:3000' },
+    proxy: {
+      '/api/v1': 'http://localhost:3000',
+      '/_curlz/config': 'http://localhost:3000',
+    },
   },
 }))
