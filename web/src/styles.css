@@ -153,7 +153,8 @@ summary:hover { color: var(--accent); }
 
 .result-label { margin: 0 0 .375rem; font-size: .875rem; font-weight: 640; }
 .result-line { align-items: center; }
-.result a { color: var(--accent); font-weight: 610; overflow-wrap: anywhere; }
+.result-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem .75rem; }
+.result a, .result strong { color: var(--accent); font-weight: 610; overflow-wrap: anywhere; }
 .copy { background: var(--tint); color: var(--accent-hover); }
 .copy:hover { background: #dce8df; }
 .copy-feedback { margin: .625rem 0 0; color: var(--muted); line-height: 1.5; }
@@ -163,11 +164,18 @@ summary:hover { color: var(--accent); }
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: .25rem 1rem;
-  padding-block: .75rem 1rem;
+  gap: .5rem 1.25rem;
+  padding-block: .75rem 1.125rem;
   border-top: 1px solid var(--line);
   color: var(--muted);
   font-size: .875rem;
+}
+
+.footer-meta, .footer-links {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .25rem 1rem;
 }
 
 a, .text-button { text-underline-offset: .2em; }
@@ -251,6 +259,7 @@ a, .text-button { text-underline-offset: .2em; }
 }
 
 .account-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem .875rem; }
+.account-email { color: var(--muted); overflow-wrap: anywhere; }
 .account-nav + .workspace { padding-top: clamp(2rem, 9vh, 4.625rem); }
 
 .dashboard { flex: 1; padding-block: 3.5rem 3rem; }
@@ -296,6 +305,7 @@ a, .text-button { text-underline-offset: .2em; }
 .link-target { color: var(--muted); }
 .link-count { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .link-count strong { color: #202b25; }
+.link-actions { display: flex; flex-wrap: wrap; gap: .25rem 1rem; }
 .dashboard button:disabled { opacity: .65; cursor: wait; }
 .inline-button { min-height: 0; }
 .moderation-controls { display: grid; gap: .625rem; margin: 1.25rem 0 .75rem; }
@@ -315,6 +325,10 @@ a, .text-button { text-underline-offset: .2em; }
   border-color: var(--accent);
   color: var(--paper);
 }
+
+.recent-links { margin-top: 2rem; }
+.recent-links h2 { margin: 0; font-size: 1rem; font-weight: 660; color: var(--muted); }
+.admin-login { margin-top: 1.25rem; max-width: 28rem; }
 
 @media (max-width: 480px) {
   .dashboard { padding-top: 2rem; }

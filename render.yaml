@@ -4,14 +4,18 @@ services:
     runtime: docker
     plan: free
     region: frankfurt
-    branch: deploy/curlz
+    branch: main
     dockerfilePath: ./api/Dockerfile
     dockerContext: .
     healthCheckPath: /_curlz/health
     envVars:
       - key: DOMAIN
         value: go.curlz.xyz
-      - key: CLERK_PUBLISHABLE_KEY
-        sync: false
       - key: DATABASE_URL
+        sync: false
+      - key: CURLY_ADMIN_PASSWORD
+        sync: false
+      - key: CURLY_OPERATOR_NAME
+        sync: false
+      - key: CURLY_CONTACT_EMAIL
         sync: false

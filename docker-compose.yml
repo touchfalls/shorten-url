@@ -6,22 +6,30 @@ services:
     ports:
       - "3000:3000"
     environment:
-      DB_ADDR: "${DB_ADDR:-db:6379}"
-      DB_PASS: "${DB_PASS:-}"
       APP_PORT: "${APP_PORT:-:3000}"
       DOMAIN: "${DOMAIN:-localhost:3000}"
       API_QUOTA: "${API_QUOTA:-10}"
+      DB_ADDR: "${DB_ADDR:-db:6379}"
+      DB_PASS: "${DB_PASS:-}"
       CURLZ_USERNAME: "${CURLZ_USERNAME:-}"
       CURLZ_PASSWORD: "${CURLZ_PASSWORD:-}"
-      CLERK_PUBLISHABLE_KEY: "${CLERK_PUBLISHABLE_KEY:-}"
-      CLERK_ORIGIN: "${CLERK_ORIGIN:-}"
-      CURLY_ADMIN_USER_ID: "${CURLY_ADMIN_USER_ID:-}"
+      CURLY_ORIGIN: "${CURLY_ORIGIN:-}"
+      CURLY_ADMIN_PASSWORD: "${CURLY_ADMIN_PASSWORD:-}"
+      CURLY_OPERATOR_NAME: "${CURLY_OPERATOR_NAME:-}"
+      CURLY_CONTACT_EMAIL: "${CURLY_CONTACT_EMAIL:-}"
+      CURLY_PROXY_HEADER: "${CURLY_PROXY_HEADER:-}"
       DATABASE_URL: "${DATABASE_URL:-}"
     depends_on:
       - db
+    restart: unless-stopped
+
   db:
     build: db
     ports:
       - "6379:6379"
     volumes:
-      - ./data:/data
+      - redis-data:/data
+    restart: unless-stopped
+
+volumes:
+  redis-data:

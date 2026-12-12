@@ -2,10 +2,14 @@ package routes
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"mime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"uuid"
 
@@ -14,38 +18,159 @@ import (
 	"github.com/gofiber/fiber/v3"
 )
 
-type accountSubjectKey struct{}
-
-func SetAccountSubject(c fiber.Ctx, subject string) {
-	c.Locals(accountSubjectKey{}, subject)
+// QuotaLimiter tracks anonymous link creation quotas in RAM using an ephemeral salted hash
+// of the client address, so no visitor IP addresses are ever written to PostgreSQL or logs.
+// shortcut: in-memory quota resets on server restart and is per-instance; move to Redis if horizontally scaled
+type QuotaLimiter struct {
+	mu      sync.Mutex
+	salt    [16]byte
+	window  time.Duration
+	quota   int
+	entries map[string]*quotaBucket
 }
 
-func RequireAdmin(adminID string) fiber.Handler {
-	adminID = strings.TrimSpace(adminID)
-	return func(c fiber.Ctx) error {
-		subject, _ := c.Locals(accountSubjectKey{}).(string)
-		if adminID == "" || subject != adminID {
-			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "admin access required"})
-		}
-		return c.Next()
+type quotaBucket struct {
+	created  []time.Time
+	refunded []time.Time
+}
+
+func NewQuotaLimiter(quota int, window time.Duration) *QuotaLimiter {
+	var salt [16]byte
+	_, _ = rand.Read(salt[:])
+	return &QuotaLimiter{
+		salt:    salt,
+		window:  window,
+		quota:   quota,
+		entries: make(map[string]*quotaBucket),
 	}
+}
+
+func (q *QuotaLimiter) key(raw string) string {
+	h := sha256.New()
+	_, _ = h.Write(q.salt[:])
+	_, _ = h.Write([]byte(raw))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func pruneTimes(times []time.Time, cutoff time.Time) []time.Time {
+	keep := times[:0]
+	for _, ts := range times {
+		if ts.After(cutoff) {
+			keep = append(keep, ts)
+		}
+	}
+	return keep
+}
+
+func (q *QuotaLimiter) bucketLocked(k string, now time.Time) *quotaBucket {
+	cutoff := now.Add(-q.window)
+	if len(q.entries) > 2048 {
+		for ek, eb := range q.entries {
+			eb.created = pruneTimes(eb.created, cutoff)
+			eb.refunded = pruneTimes(eb.refunded, cutoff)
+			if len(eb.created) == 0 && len(eb.refunded) == 0 {
+				delete(q.entries, ek)
+			}
+		}
+	}
+	b := q.entries[k]
+	if b == nil {
+		b = &quotaBucket{}
+		q.entries[k] = b
+		return b
+	}
+	b.created = pruneTimes(b.created, cutoff)
+	b.refunded = pruneTimes(b.refunded, cutoff)
+	return b
+}
+
+func (q *QuotaLimiter) stateLocked(b *quotaBucket, now time.Time) (int, time.Duration) {
+	used := len(b.created) - len(b.refunded)
+	remaining := max(0, q.quota-used)
+	reset := q.window
+	if len(b.created) > 0 {
+		reset = max(0, b.created[0].Add(q.window).Sub(now))
+	}
+	return remaining, reset
+}
+
+func (q *QuotaLimiter) Reserve(client string) (remaining int, reset time.Duration, ok bool) {
+	now := time.Now()
+	k := q.key(client)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	b := q.bucketLocked(k, now)
+	remaining, reset = q.stateLocked(b, now)
+	if remaining == 0 {
+		return 0, reset, false
+	}
+	b.created = append(b.created, now)
+	remaining, reset = q.stateLocked(b, now)
+	return remaining, reset, true
+}
+
+func (q *QuotaLimiter) Cancel(client string) {
+	now := time.Now()
+	k := q.key(client)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	b := q.bucketLocked(k, now)
+	if len(b.created) > 0 {
+		b.created = b.created[:len(b.created)-1]
+	}
+}
+
+func (q *QuotaLimiter) Refund(client string) (int, time.Duration) {
+	now := time.Now()
+	k := q.key(client)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	b := q.bucketLocked(k, now)
+	b.refunded = append(b.refunded, now)
+	return q.stateLocked(b, now)
+}
+
+func ClientKey(c fiber.Ctx, proxyHeader string) string {
+	if proxyHeader != "" {
+		if value := strings.TrimSpace(c.Get(proxyHeader)); value != "" {
+			if first, _, ok := strings.Cut(value, ","); ok {
+				value = strings.TrimSpace(first)
+			}
+			if value != "" {
+				return value
+			}
+		}
+	}
+	return c.IP()
 }
 
 type AccountHandler struct {
-	store  *database.Accounts
-	domain string
-	quota  int
+	store       *database.Accounts
+	domain      string
+	limiter     *QuotaLimiter
+	proxyHeader string
 }
 
-func NewAccountHandler(store *database.Accounts, domain string, quota int) AccountHandler {
-	return AccountHandler{store: store, domain: domain, quota: quota}
+type anonymousResponse struct {
+	ID              int64         `json:"id"`
+	URL             string        `json:"url"`
+	CustomShort     string        `json:"short"`
+	Expiry          time.Duration `json:"expiry"`
+	XRateRemaining  int           `json:"rate_limit"`
+	XRateLimitReset time.Duration `json:"rate_limit_reset"`
+	ManageToken     string        `json:"manage_token"`
+}
+
+func NewAccountHandler(store *database.Accounts, domain string, quota int, proxyHeader string) AccountHandler {
+	return AccountHandler{
+		store:       store,
+		domain:      domain,
+		limiter:     NewQuotaLimiter(quota, quotaWindow),
+		proxyHeader: strings.TrimSpace(proxyHeader),
+	}
 }
 
 func (h AccountHandler) ShortenURL(c fiber.Ctx) error {
-	subject, _ := c.Locals(accountSubjectKey{}).(string)
-	if subject == "" {
-		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "sign in required"})
-	}
 	contentType, _, err := mime.ParseMediaType(c.Get(fiber.HeaderContentType))
 	if err != nil || contentType != fiber.MIMEApplicationJSON {
 		return c.Status(fiber.StatusUnsupportedMediaType).JSON(fiber.Map{"error": "expected application/json"})
@@ -55,58 +180,81 @@ func (h AccountHandler) ShortenURL(c fiber.Ctx) error {
 		return c.Status(validation.Code).JSON(fiber.Map{"error": validation.Message})
 	}
 
+	client := ClientKey(c, h.proxyHeader)
+	remaining, reset, allowed := h.limiter.Reserve(client)
+	if !allowed {
+		return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{
+			"error":            "Rate limit exceeded",
+			"rate_limit_reset": max(1, (reset+time.Minute-1)/time.Minute),
+		})
+	}
+
 	ctx, cancel := context.WithTimeout(c.Context(), 8*time.Second)
 	defer cancel()
 	id := body.CustomShort
-	var allowance database.Allowance
+	var created database.CreatedLink
 	for range 3 {
 		id = body.CustomShort
 		if id == "" {
 			id = uuid.New().String()[:8]
 		}
-		allowance, err = h.store.Create(ctx, subject, id, body.URL, body.Expiry*time.Hour, h.quota)
+		created, err = h.store.Create(ctx, id, body.URL, body.Expiry*time.Hour)
 		if !errors.Is(err, database.ErrAliasTaken) || body.CustomShort != "" {
 			break
 		}
 	}
 
+	if err != nil {
+		h.limiter.Cancel(client)
+	}
 	switch {
-	case errors.Is(err, database.ErrQuotaExceeded):
-		return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{
-			"error": "Rate limit exceeded", "rate_limit_reset": max(1, (allowance.Reset+time.Minute-1)/time.Minute),
-		})
 	case errors.Is(err, database.ErrAliasTaken) && body.CustomShort != "":
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "URL custom short is already in use"})
 	case err != nil:
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Unable to connect to server"})
 	default:
-		return c.JSON(response{
-			URL: body.URL, CustomShort: h.domain + "/" + id, Expiry: body.Expiry,
-			XRateRemaining: allowance.Remaining, XRateLimitReset: max(0, allowance.Reset/time.Minute),
+		return c.JSON(anonymousResponse{
+			ID:              created.ID,
+			URL:             body.URL,
+			CustomShort:     h.domain + "/" + id,
+			Expiry:          body.Expiry,
+			XRateRemaining:  remaining,
+			XRateLimitReset: max(0, reset/time.Minute),
+			ManageToken:     created.ManageToken,
 		})
 	}
 }
 
-func (h AccountHandler) Dashboard(c fiber.Ctx) error {
-	subject, _ := c.Locals(accountSubjectKey{}).(string)
-	if subject == "" {
-		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "sign in required"})
+func (h AccountHandler) DisableLink(c fiber.Ctx) error {
+	contentType, _, err := mime.ParseMediaType(c.Get(fiber.HeaderContentType))
+	if err != nil || contentType != fiber.MIMEApplicationJSON {
+		return c.Status(fiber.StatusUnsupportedMediaType).JSON(fiber.Map{"error": "expected application/json"})
 	}
-	var cursor int64
-	if value := c.Query("before"); value != "" {
-		var err error
-		cursor, err = strconv.ParseInt(value, 10, 64)
-		if err != nil || cursor <= 0 {
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid cursor"})
-		}
+	id, err := strconv.ParseInt(c.Params("id"), 10, 64)
+	if err != nil || id <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid link id"})
 	}
+	var body struct {
+		Token string `json:"token"`
+	}
+	if err := c.Bind().Body(&body); err != nil || strings.TrimSpace(body.Token) == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid manage token"})
+	}
+
 	ctx, cancel := context.WithTimeout(c.Context(), 8*time.Second)
 	defer cancel()
-	result, err := h.store.Dashboard(ctx, subject, cursor)
+	err = h.store.DisableByToken(ctx, id, strings.TrimSpace(body.Token))
+	if errors.Is(err, database.ErrLinkMissing) {
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "link not found or already inactive"})
+	}
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Unable to connect to server"})
 	}
-	return c.JSON(result)
+	remaining, reset := h.limiter.Refund(ClientKey(c, h.proxyHeader))
+	return c.JSON(fiber.Map{
+		"rate_limit":       remaining,
+		"rate_limit_reset": max(0, reset/time.Minute),
+	})
 }
 
 func (h AccountHandler) ResolveURL(c fiber.Ctx) error {
@@ -115,7 +263,7 @@ func (h AccountHandler) ResolveURL(c fiber.Ctx) error {
 	defer cancel()
 	target, err := h.store.Resolve(ctx, c.Params("url"), c.Method() == fiber.MethodGet)
 	if errors.Is(err, database.ErrLinkMissing) {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "short not found in the database"})
+		return sendMissingLink(c)
 	}
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "cannot connect to database"})

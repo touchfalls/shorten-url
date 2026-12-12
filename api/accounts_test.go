@@ -1,10 +1,7 @@
 package main
 
 import (
-	"crypto"
-	"crypto/rand"
-	"crypto/rsa"
-	"encoding/base64"
+	"context"
 	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
@@ -18,43 +15,27 @@ import (
 	"shorten-url/api/database"
 	"shorten-url/api/routes"
 
-	"github.com/coreos/go-oidc/v3/oidc"
-	"github.com/go-jose/go-jose/v4"
-	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/gofiber/fiber/v3"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func sessionVerifier(t *testing.T, origin string) (fiber.Handler, func(string, string, string, time.Time) string) {
-	t.Helper()
-	private, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: private}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	issuer := "https://clerk.example.test"
-	verifier := oidc.NewVerifier(issuer, &oidc.StaticKeySet{PublicKeys: []crypto.PublicKey{&private.PublicKey}},
-		&oidc.Config{SkipClientIDCheck: true})
-	return requireSession(verifier, origin), func(owner, authorizedParty, status string, expiry time.Time) string {
-		t.Helper()
-		token, err := jwt.Signed(signer).Claims(map[string]any{
-			"iss": issuer, "sub": owner, "azp": authorizedParty, "sid": "sess_test", "sts": status, "exp": expiry.Unix(),
-		}).Serialize()
-		if err != nil {
-			t.Fatal(err)
+func fakeAdminVerifier(validToken string) fiber.Handler {
+	return requireAdminSession("secret-admin-pass", func(_ context.Context, token string) error {
+		if token != validToken {
+			return database.ErrSessionMissing
 		}
-		return token
-	}
+		return nil
+	})
 }
 
-func accountRequest(t *testing.T, app *fiber.App, method, path, token, body string) *http.Response {
+func testRequest(t *testing.T, app *fiber.App, method, path, adminCookie, origin, body string) *http.Response {
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if adminCookie != "" {
+		req.AddCookie(&http.Cookie{Name: adminCookieName, Value: adminCookie})
+	}
+	if origin != "" {
+		req.Header.Set("Origin", origin)
 	}
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
@@ -67,101 +48,110 @@ func accountRequest(t *testing.T, app *fiber.App, method, path, token, body stri
 	return response
 }
 
-func TestAccountSessionChecks(t *testing.T) {
+func TestAdminAuthAndOriginChecks(t *testing.T) {
 	const origin = "https://go.curlz.xyz"
-	auth, token := sessionVerifier(t, origin)
 	app := fiber.New()
-	app.Get("/account", auth, func(c fiber.Ctx) error { return c.SendStatus(200) })
+	setupAnonymousStore(
+		app,
+		nil,
+		routes.NewAccountHandler(nil, "go.curlz.xyz", 1, ""),
+		siteConfig{SelfDisable: true, AdminEnabled: true, ContactEmail: "abuse@example.ru"},
+		origin,
+		"secret-admin-pass",
+		"",
+		fakeAdminVerifier("valid-admin-cookie"),
+	)
 
-	validUntil := time.Now().Add(time.Minute)
 	for _, test := range []struct {
-		name, token string
-		want        int
+		name, method, path, cookie, origin, body string
+		want                                     int
 	}{
-		{"missing", "", 401},
-		{"invalid", "invalid", 401},
-		{"other origin", token("user-a", "https://example.com", "active", validUntil), 401},
-		{"pending account", token("user-a", origin, "pending", validUntil), 401},
-		{"expired", token("user-a", origin, "active", time.Now().Add(-time.Minute)), 401},
-		{"valid", token("user-a", origin, "active", validUntil), 200},
+		{"anonymous admin access", "GET", "/api/v1/admin/access", "", "", "", 401},
+		{"wrong admin cookie", "GET", "/api/v1/admin/access", "bad", "", "", 401},
+		{"valid admin cookie", "GET", "/api/v1/admin/access", "valid-admin-cookie", "", "", 204},
+		{"wrong admin password", "POST", "/api/v1/admin/login", "", origin, `{"password":"wrong"}`, 401},
+		{"cross-origin admin login blocked", "POST", "/api/v1/admin/login", "", "https://evil.example", `{"password":"secret-admin-pass"}`, 403},
+		{"cross-origin shorten blocked", "POST", "/api/v1", "", "https://evil.example", `{"url":"https://example.org"}`, 403},
+		{"cross-origin disable blocked", "POST", "/api/v1/links/1/disable", "", "https://evil.example", `{"token":"abc"}`, 403},
+		{"invalid disable link id", "POST", "/api/v1/links/0/disable", "", origin, `{"token":"abc"}`, 400},
+		{"missing disable token", "POST", "/api/v1/links/1/disable", "", origin, `{"token":""}`, 400},
+		{"invalid moderation cursor", "GET", "/api/v1/admin/links?before=0", "valid-admin-cookie", origin, "", 400},
+		{"invalid moderation status", "GET", "/api/v1/admin/links?status=unknown", "valid-admin-cookie", origin, "", 400},
+		{"invalid moderation id", "POST", "/api/v1/admin/links/0/block", "valid-admin-cookie", origin, "", 400},
+		{"unknown moderation action", "POST", "/api/v1/admin/links/1/delete", "valid-admin-cookie", origin, "", 404},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			res := accountRequest(t, app, "GET", "/account", test.token, "")
+			res := testRequest(t, app, test.method, test.path, test.cookie, test.origin, test.body)
 			if res.StatusCode != test.want {
 				t.Errorf("status = %d, want %d", res.StatusCode, test.want)
 			}
 		})
 	}
-}
 
-func TestClerkIssuer(t *testing.T) {
-	key := "pk_test_" + base64.RawStdEncoding.EncodeToString([]byte("curly.clerk.accounts.dev$"))
-	issuer, err := clerkIssuer(key)
-	if err != nil || issuer != "https://curly.clerk.accounts.dev" {
-		t.Fatalf("issuer = %q, err = %v", issuer, err)
+	crossSiteReq := httptest.NewRequest("POST", "/api/v1/admin/logout", nil)
+	crossSiteReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossSiteRes, err := app.Test(crossSiteReq)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := clerkIssuer("sk_test_not_a_publishable_key"); err == nil {
-		t.Fatal("expected secret key to be rejected")
-	}
-}
-
-func TestAdminAccess(t *testing.T) {
-	const origin = "https://go.curlz.xyz"
-	auth, token := sessionVerifier(t, origin)
-	app := fiber.New()
-	setupAccounts(app, routes.NewAccountHandler(nil, "go.curlz.xyz", 1), "pk_test_example", "  admin\n", auth)
-	expiry := time.Now().Add(time.Minute)
-	adminToken := token("admin", origin, "active", expiry)
-	for _, test := range []struct {
-		name, token string
-		want        int
-	}{
-		{"anonymous", "", 401},
-		{"other user", token("other", origin, "active", expiry), 403},
-		{"admin", adminToken, 204},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			for _, path := range []string{"/api/v1/admin/access", "/api/v1/admin/links"} {
-				if test.want == 204 && path != "/api/v1/admin/access" {
-					continue
-				}
-				res := accountRequest(t, app, "GET", path, test.token, "")
-				if res.StatusCode != test.want {
-					t.Errorf("%s: status = %d, want %d", path, res.StatusCode, test.want)
-				}
-			}
-			if test.want != 204 {
-				res := accountRequest(t, app, "POST", "/api/v1/admin/links/1/block", test.token, "")
-				if res.StatusCode != test.want {
-					t.Errorf("moderation: status = %d, want %d", res.StatusCode, test.want)
-				}
-			}
-		})
-	}
-
-	for _, bad := range []struct {
-		method, path string
-		want         int
-	}{
-		{"GET", "/api/v1/admin/links?before=0", 400},
-		{"GET", "/api/v1/admin/links?status=unknown", 400},
-		{"POST", "/api/v1/admin/links/0/block", 400},
-		{"POST", "/api/v1/admin/links/1/delete", 404},
-	} {
-		res := accountRequest(t, app, bad.method, bad.path, adminToken, "")
-		if res.StatusCode != bad.want {
-			t.Errorf("%s %s: status = %d, want %d", bad.method, bad.path, res.StatusCode, bad.want)
-		}
+	_ = crossSiteRes.Body.Close()
+	if crossSiteRes.StatusCode != 403 {
+		t.Fatalf("Sec-Fetch-Site cross-site status = %d, want 403", crossSiteRes.StatusCode)
 	}
 
 	disabledApp := fiber.New()
-	setupAccounts(disabledApp, routes.NewAccountHandler(nil, "go.curlz.xyz", 1), "pk_test_example", "   ", auth)
-	if res := accountRequest(t, disabledApp, "GET", "/api/v1/admin/access", adminToken, ""); res.StatusCode != 403 {
-		t.Errorf("disabled admin status = %d, want 403", res.StatusCode)
+	setupAnonymousStore(
+		disabledApp,
+		nil,
+		routes.NewAccountHandler(nil, "go.curlz.xyz", 1, ""),
+		siteConfig{SelfDisable: true, AdminEnabled: false},
+		origin,
+		"   ",
+		"",
+		requireAdminSession("   ", nil),
+	)
+	if res := testRequest(t, disabledApp, "GET", "/api/v1/admin/access", "valid-admin-cookie", origin, ""); res.StatusCode != 403 {
+		t.Errorf("disabled admin access status = %d, want 403", res.StatusCode)
+	}
+	if res := testRequest(t, disabledApp, "POST", "/api/v1/admin/login", "", origin, `{"password":"any"}`); res.StatusCode != 403 {
+		t.Errorf("disabled admin login status = %d, want 403", res.StatusCode)
 	}
 }
 
-func TestAccountLinksPostgreSQL(t *testing.T) {
+func TestAnonymousQuotaRefund(t *testing.T) {
+	limiter := routes.NewQuotaLimiter(1, 30*time.Minute)
+	rem, _, ok := limiter.Reserve("203.0.113.10")
+	if !ok || rem != 0 {
+		t.Fatalf("first reserve = (%d, %v), want (0, true)", rem, ok)
+	}
+	if _, _, ok := limiter.Reserve("203.0.113.10"); ok {
+		t.Fatal("second reserve should exceed quota")
+	}
+	rem, _ = limiter.Refund("203.0.113.10")
+	if rem != 1 {
+		t.Fatalf("remaining after refund = %d, want 1", rem)
+	}
+	if rem, _, ok := limiter.Reserve("203.0.113.10"); !ok || rem != 0 {
+		t.Fatalf("reserve after refund = (%d, %v), want (0, true)", rem, ok)
+	}
+}
+
+func TestAuthRateLimiter(t *testing.T) {
+	limiter := newAuthLimiter(3, 10*time.Minute)
+	for i := range 3 {
+		if !limiter.allow("203.0.113.10") {
+			t.Fatalf("attempt %d unexpectedly blocked", i+1)
+		}
+	}
+	if limiter.allow("203.0.113.10") {
+		t.Fatal("4th attempt should be rate-limited")
+	}
+	if !limiter.allow("203.0.113.11") {
+		t.Fatal("distinct client should have its own bucket")
+	}
+}
+
+func TestAnonymousLinksPostgreSQL(t *testing.T) {
 	dsn := os.Getenv("CURLY_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("set CURLY_TEST_DATABASE_URL to an isolated PostgreSQL database")
@@ -179,94 +169,103 @@ func TestAccountLinksPostgreSQL(t *testing.T) {
 	t.Cleanup(pool.Close)
 
 	const origin = "https://go.curlz.xyz"
-	auth, token := sessionVerifier(t, origin)
-	app := fiber.New()
-	setupAccounts(app, routes.NewAccountHandler(store, "go.curlz.xyz", 1), "pk_test_example", "admin", auth)
+	const adminPass = "super-secret-admin-password"
 	alias := "test-" + uuid.New().String()[:8]
-	owner := "owner-" + alias
-	expiry := time.Now().Add(time.Minute)
-	first := token(owner, origin, "active", expiry)
-	second := token("other-"+alias, origin, "active", expiry)
-	admin := token("admin", origin, "active", expiry)
-	target := "https://example.org/article"
-	payload := `{"url":"` + target + `","short":"` + alias + `","expiry":1}`
 
-	expectStatus := func(want int, method, path, bearer, body string) *http.Response {
+	app := fiber.New()
+	setupAnonymousStore(
+		app,
+		store,
+		routes.NewAccountHandler(store, "go.curlz.xyz", 1, ""),
+		siteConfig{SelfDisable: true, AdminEnabled: true, ContactEmail: "abuse@example.ru"},
+		origin,
+		adminPass,
+		"",
+		requireAdminSession(adminPass, store.VerifyAdminSession),
+	)
+
+	expectStatus := func(want int, method, path, cookie, body string) *http.Response {
 		t.Helper()
-		res := accountRequest(t, app, method, path, bearer, body)
+		res := testRequest(t, app, method, path, cookie, origin, body)
 		if res.StatusCode != want {
 			t.Fatalf("%s %s: status = %d, want %d", method, path, res.StatusCode, want)
 		}
 		return res
 	}
-	dashboard := func(bearer string) database.Dashboard {
-		t.Helper()
-		res := expectStatus(200, "GET", "/api/v1/links", bearer, "")
-		var report database.Dashboard
-		if err := json.UnmarshalRead(res.Body, &report); err != nil {
-			t.Fatal(err)
+
+	loginRes := expectStatus(204, "POST", "/api/v1/admin/login", "", `{"password":"`+adminPass+`"}`)
+	var adminCookie string
+	for _, c := range loginRes.Cookies() {
+		if c.Name == adminCookieName && c.Value != "" {
+			adminCookie = c.Value
 		}
-		return report
+	}
+	if adminCookie == "" {
+		t.Fatal("missing admin session cookie")
 	}
 
-	expectStatus(401, "GET", "/api/v1/links", "", "")
-	expectStatus(401, "POST", "/api/v1", "", payload)
-	expectStatus(200, "POST", "/api/v1", first, payload)
-	expectStatus(429, "POST", "/api/v1", first, `{"url":"https://example.org"}`)
-	expectStatus(403, "POST", "/api/v1", second, payload)
-	expectStatus(200, "GET", "/_curlz/config", "", "")
+	target := "https://example.org/article"
+	payload := `{"url":"` + target + `","short":"` + alias + `","expiry":1}`
+
+	createRes := expectStatus(200, "POST", "/api/v1", "", payload)
+	if len(createRes.Cookies()) != 0 {
+		t.Fatalf("anonymous shorten must not set cookies, got %v", createRes.Cookies())
+	}
+	var created struct {
+		ID          int64  `json:"id"`
+		ManageToken string `json:"manage_token"`
+	}
+	if err := json.UnmarshalRead(createRes.Body, &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.ID <= 0 || created.ManageToken == "" {
+		t.Fatalf("unexpected created response: %+v", created)
+	}
+	expectStatus(429, "POST", "/api/v1", "", `{"url":"https://example.org"}`)
 
 	redirect := expectStatus(301, "GET", "/"+alias, "", "")
 	if redirect.Header.Get("Location") != target || redirect.Header.Get("Cache-Control") != "no-store" {
 		t.Fatalf("unexpected redirect headers: %v", redirect.Header)
 	}
-	expectStatus(301, "HEAD", "/"+alias, "", "")
-	if got := dashboard(second); got.Total != 0 || len(got.Links) != 0 {
-		t.Fatalf("other account sees another owner's link: %+v", got)
-	}
-	if got := dashboard(first); got.Total != 1 || got.Active != 1 || got.Clicks != 1 ||
-		len(got.Links) != 1 || got.Links[0].Clicks != 1 {
-		t.Fatalf("unexpected active link stats: %+v", got)
-	}
-	linkID := dashboard(first).Links[0].ID
-	path := "/api/v1/admin/links/" + strconv.FormatInt(linkID, 10)
+
+	linkID := strconv.FormatInt(created.ID, 10)
 	adminLinks := func(query string) database.Dashboard {
 		t.Helper()
-		res := expectStatus(200, "GET", "/api/v1/admin/links"+query, admin, "")
+		res := expectStatus(200, "GET", "/api/v1/admin/links"+query, adminCookie, "")
 		var moderation database.Dashboard
 		if err := json.UnmarshalRead(res.Body, &moderation); err != nil {
 			t.Fatal(err)
 		}
 		return moderation
 	}
-	if moderation := adminLinks("?q=" + owner); moderation.Total < 1 || moderation.Active < 1 ||
-		len(moderation.Links) != 1 || moderation.Links[0].OwnerID != owner || moderation.Links[0].ID != linkID {
-		t.Fatalf("unexpected moderation list: %+v", moderation)
+	if mod := adminLinks("?q=" + alias); mod.Total < 1 || mod.Active < 1 || len(mod.Links) != 1 || mod.Links[0].Clicks != 1 {
+		t.Fatalf("unexpected moderation list: %+v", mod)
 	}
-	expectStatus(403, "POST", path+"/block", second, "")
-	expectStatus(204, "POST", path+"/block", admin, "")
+
+	// Admin blocks link -> redirect stops and creator cannot self-disable a blocked link.
+	expectStatus(204, "POST", "/api/v1/admin/links/"+linkID+"/block", adminCookie, "")
 	expectStatus(404, "GET", "/"+alias, "", "")
-	if got := dashboard(first); got.Active != 0 || !got.Links[0].Blocked {
-		t.Fatal("blocked link must be marked in history")
-	}
-	if moderation := adminLinks("?status=blocked&q=" + alias); moderation.Blocked < 1 || len(moderation.Links) != 1 {
-		t.Fatalf("blocked link missing from filtered moderation list: %+v", moderation)
-	}
-	if moderation := adminLinks("?status=active&q=" + alias); len(moderation.Links) != 0 {
-		t.Fatalf("blocked link should not appear in active moderation filter: %+v", moderation)
-	}
-	expectStatus(204, "POST", path+"/restore", admin, "")
+	expectStatus(404, "POST", "/api/v1/links/"+linkID+"/disable", "", `{"token":"`+created.ManageToken+`"}`)
+	expectStatus(204, "POST", "/api/v1/admin/links/"+linkID+"/restore", adminCookie, "")
 	expectStatus(301, "HEAD", "/"+alias, "", "")
-	if _, err := pool.Exec(t.Context(), "UPDATE curly_links SET expires_at = now() WHERE owner_id = $1", owner); err != nil {
+
+	// Wrong token rejected; valid manage_token disables link, frees alias, and refunds quota.
+	expectStatus(404, "POST", "/api/v1/links/"+linkID+"/disable", "", `{"token":"wrong-token"}`)
+	disableRes := expectStatus(200, "POST", "/api/v1/links/"+linkID+"/disable", "", `{"token":"`+created.ManageToken+`"}`)
+	var quotaState struct {
+		RateLimit int `json:"rate_limit"`
+	}
+	if err := json.UnmarshalRead(disableRes.Body, &quotaState); err != nil {
 		t.Fatal(err)
 	}
+	if quotaState.RateLimit != 1 {
+		t.Fatalf("expected refunded rate_limit = 1, got %d", quotaState.RateLimit)
+	}
 	expectStatus(404, "GET", "/"+alias, "", "")
-	expectStatus(200, "POST", "/api/v1", second, payload)
-	if got := dashboard(first); got.Total != 1 || got.Active != 0 || got.Clicks != 1 ||
-		len(got.Links) != 1 || got.Links[0].Active {
-		t.Fatalf("expired link history was not preserved: %+v", got)
-	}
-	if got := dashboard(second); got.Total != 1 || got.Clicks != 0 {
-		t.Fatalf("new alias owner should have a separate count: %+v", got)
-	}
+	expectStatus(200, "POST", "/api/v1", "", payload)
+
+	expectStatus(204, "POST", "/api/v1/admin/logout", adminCookie, "")
+	expectStatus(401, "GET", "/api/v1/admin/access", adminCookie, "")
+
+	_, _ = pool.Exec(t.Context(), "DELETE FROM curly_links WHERE alias = $1", alias)
 }
