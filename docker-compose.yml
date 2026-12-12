@@ -11,6 +11,8 @@ services:
       APP_PORT: "${APP_PORT:-:3000}"
       DOMAIN: "${DOMAIN:-localhost:3000}"
       API_QUOTA: "${API_QUOTA:-10}"
+      CURLZ_USERNAME: "${CURLZ_USERNAME:-}"
+      CURLZ_PASSWORD: "${CURLZ_PASSWORD:-}"
     depends_on:
       - db
   db:

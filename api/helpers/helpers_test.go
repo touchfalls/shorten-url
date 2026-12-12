@@ -48,8 +48,6 @@ func TestEnforceHTTP(t *testing.T) {
 // TestRemoveDomainError проверяет защиту от сокращения ссылок на собственный домен сервиса (DOMAIN):
 // функция должна возвращать false для самого домена (в любом виде) и true для любых других доменов.
 func TestRemoveDomainError(t *testing.T) {
-	t.Setenv("DOMAIN", "localhost:3000")
-
 	tests := []struct {
 		name string
 		url  string
@@ -99,7 +97,7 @@ func TestRemoveDomainError(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := RemoveDomainError(tt.url); got != tt.want {
+			if got := RemoveDomainError(tt.url, "localhost:3000"); got != tt.want {
 				t.Errorf("RemoveDomainError(%q) = %v, want %v", tt.url, got, tt.want)
 			}
 		})

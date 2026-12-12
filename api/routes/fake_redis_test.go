@@ -52,16 +52,25 @@ func (s *fakeRedis) addr() string {
 }
 
 func (s *fakeRedis) set(db int, key, val string, ttl time.Duration) {
+	s.setEntry(db, key, val, ttl, false)
+}
+
+func (s *fakeRedis) setEntry(db int, key, val string, ttl time.Duration, onlyIfAbsent bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dbs[db] == nil {
 		s.dbs[db] = make(map[string]redisEntry)
+	}
+	if existing, found := s.dbs[db][key]; onlyIfAbsent && found &&
+		(existing.expiresAt.IsZero() || time.Now().Before(existing.expiresAt)) {
+		return false
 	}
 	e := redisEntry{val: val}
 	if ttl > 0 {
 		e.expiresAt = time.Now().Add(ttl)
 	}
 	s.dbs[db][key] = e
+	return true
 }
 
 func (s *fakeRedis) get(db int, key string) (redisEntry, bool) {
@@ -155,21 +164,29 @@ func (s *fakeRedis) handleConn(conn net.Conn) {
 				break
 			}
 			var ttl time.Duration
-			for i := 3; i+1 < len(args); i += 2 {
-				opt := strings.ToUpper(args[i])
-				n, convErr := strconv.ParseInt(args[i+1], 10, 64)
-				if convErr != nil {
-					continue
-				}
-				switch opt {
-				case "EX":
-					ttl = time.Duration(n) * time.Second
-				case "PX":
+			onlyIfAbsent := false
+			for i := 3; i < len(args); i++ {
+				option := strings.ToUpper(args[i])
+				switch option {
+				case "NX":
+					onlyIfAbsent = true
+				case "EX", "PX":
+					if i+1 == len(args) {
+						continue
+					}
+					i++
+					n, _ := strconv.ParseInt(args[i], 10, 64)
 					ttl = time.Duration(n) * time.Millisecond
+					if option == "EX" {
+						ttl = time.Duration(n) * time.Second
+					}
 				}
 			}
-			s.set(curDB, args[1], args[2], ttl)
-			_, _ = w.WriteString("+OK\r\n")
+			if s.setEntry(curDB, args[1], args[2], ttl, onlyIfAbsent) {
+				_, _ = w.WriteString("+OK\r\n")
+			} else {
+				_, _ = w.WriteString("$-1\r\n")
+			}
 		case "INCR", "DECR":
 			if len(args) < 2 {
 				_, _ = w.WriteString("-ERR wrong number of arguments\r\n")

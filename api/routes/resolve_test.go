@@ -16,12 +16,6 @@ import (
 	"github.com/gofiber/fiber/v3"
 )
 
-func newResolveApp() *fiber.App {
-	app := fiber.New()
-	app.Get("/:url", ResolveURL)
-	return app
-}
-
 // TestResolveURL_Success проверяет успешный редирект 301 на сохранённый URL
 // и увеличение счётчика переходов "counter" в Redis DB 1.
 func TestResolveURL_Success(t *testing.T) {
@@ -31,7 +25,7 @@ func TestResolveURL_Success(t *testing.T) {
 	t.Setenv("DB_ADDR", rdb.addr())
 	t.Setenv("DB_PASS", "")
 
-	app := newResolveApp()
+	app := newShortenApp(t)
 
 	for i := 1; i <= 2; i++ {
 		req := httptest.NewRequest("GET", "/go-doc", nil)
@@ -62,7 +56,7 @@ func TestResolveURL_NotFound(t *testing.T) {
 	t.Setenv("DB_ADDR", rdb.addr())
 	t.Setenv("DB_PASS", "")
 
-	app := newResolveApp()
+	app := newShortenApp(t)
 	req := httptest.NewRequest("GET", "/missing", nil)
 	resp, err := app.Test(req)
 	if err != nil {
@@ -93,7 +87,7 @@ func TestResolveURL_DatabaseError(t *testing.T) {
 	t.Setenv("DB_ADDR", closedAddr(t))
 	t.Setenv("DB_PASS", "")
 
-	app := newResolveApp()
+	app := newShortenApp(t)
 	req := httptest.NewRequest("GET", "/anything", nil)
 	resp, err := app.Test(req)
 	if err != nil {

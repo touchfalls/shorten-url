@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: curlz
+    runtime: docker
+    plan: free
+    region: frankfurt
+    branch: deploy/curlz
+    dockerfilePath: ./api/Dockerfile
+    dockerContext: .
+    healthCheckPath: /_curlz/health
+    envVars:
+      - key: DOMAIN
+        value: go.curlz.xyz
+      - key: CURLZ_USERNAME
+        value: owner
+      - key: CURLZ_PASSWORD
+        generateValue: true
+      - key: REDIS_URL
+        sync: false

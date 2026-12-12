@@ -20,6 +20,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"shorten-url/api/database"
 	"strings"
 	"testing"
 	"time"
@@ -27,10 +29,17 @@ import (
 	"github.com/gofiber/fiber/v3"
 )
 
-func newShortenApp() *fiber.App {
+func newShortenApp(t *testing.T) *fiber.App {
+	t.Helper()
+	store, err := database.Open(os.Getenv("REDIS_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	handler := New(store, os.Getenv("DOMAIN"), os.Getenv("API_QUOTA"), "")
 	app := fiber.New()
-	app.Post("/api/v1", ShortenURL)
-	app.Get("/:url", ResolveURL)
+	app.Post("/api/v1", handler.ShortenURL)
+	app.Get("/:url", handler.ResolveURL)
 	return app
 }
 
@@ -59,7 +68,7 @@ func TestShortenURL_SuccessAutoShort(t *testing.T) {
 	rdb := startFakeRedis(t)
 	setupShortenEnv(t, rdb.addr(), "short.example.com", "10")
 
-	app := newShortenApp()
+	app := newShortenApp(t)
 	resp := postShorten(t, app, `{"url":"https://example.com/article"}`)
 	defer resp.Body.Close()
 
@@ -112,7 +121,7 @@ func TestShortenURL_EnforceHTTPAndCustomParams(t *testing.T) {
 	rdb := startFakeRedis(t)
 	setupShortenEnv(t, rdb.addr(), "localhost:3000", "10")
 
-	app := newShortenApp()
+	app := newShortenApp(t)
 	resp := postShorten(t, app, `{"url":"example.com/docs","short":"my-link","expiry":48}`)
 	defer resp.Body.Close()
 
@@ -151,7 +160,7 @@ func TestShortenURL_NegativeExpiryDefaultsTo24(t *testing.T) {
 	rdb := startFakeRedis(t)
 	setupShortenEnv(t, rdb.addr(), "localhost:3000", "10")
 
-	app := newShortenApp()
+	app := newShortenApp(t)
 	resp := postShorten(t, app, `{"url":"https://example.com","short":"neg-exp","expiry":-5}`)
 	defer resp.Body.Close()
 
@@ -173,7 +182,7 @@ func TestShortenURL_InvalidJSON(t *testing.T) {
 	rdb := startFakeRedis(t)
 	setupShortenEnv(t, rdb.addr(), "localhost:3000", "10")
 
-	app := newShortenApp()
+	app := newShortenApp(t)
 	resp := postShorten(t, app, `{"url":`)
 	defer resp.Body.Close()
 
@@ -208,7 +217,7 @@ func TestShortenURL_InvalidURL(t *testing.T) {
 			rdb := startFakeRedis(t)
 			setupShortenEnv(t, rdb.addr(), "localhost:3000", "10")
 
-			app := newShortenApp()
+			app := newShortenApp(t)
 			resp := postShorten(t, app, tt.payload)
 			defer resp.Body.Close()
 
@@ -238,7 +247,7 @@ func TestShortenURL_DomainError(t *testing.T) {
 	rdb := startFakeRedis(t)
 	setupShortenEnv(t, rdb.addr(), "short.example.com", "10")
 
-	app := newShortenApp()
+	app := newShortenApp(t)
 	resp := postShorten(t, app, `{"url":"https://short.example.com/loop"}`)
 	defer resp.Body.Close()
 
@@ -262,7 +271,7 @@ func TestShortenURL_DuplicateCustomShort(t *testing.T) {
 	rdb.set(0, "taken", "https://first.example.com", time.Hour)
 	setupShortenEnv(t, rdb.addr(), "localhost:3000", "10")
 
-	app := newShortenApp()
+	app := newShortenApp(t)
 	resp := postShorten(t, app, `{"url":"https://second.example.com","short":"taken"}`)
 	defer resp.Body.Close()
 
@@ -291,7 +300,7 @@ func TestShortenURL_RateLimitExceeded(t *testing.T) {
 	rdb := startFakeRedis(t)
 	setupShortenEnv(t, rdb.addr(), "localhost:3000", "2")
 
-	app := newShortenApp()
+	app := newShortenApp(t)
 
 	for i, wantRemaining := range []int{1, 0} {
 		resp := postShorten(t, app, `{"url":"https://example.com"}`)
@@ -334,7 +343,7 @@ func TestShortenURL_RateLimitExceeded(t *testing.T) {
 func TestShortenURL_DatabaseUnavailable(t *testing.T) {
 	setupShortenEnv(t, closedAddr(t), "localhost:3000", "10")
 
-	app := newShortenApp()
+	app := newShortenApp(t)
 	resp := postShorten(t, app, `{"url":"https://example.com"}`)
 	defer resp.Body.Close()
 
@@ -358,7 +367,7 @@ func TestShortenURL_SaveError(t *testing.T) {
 	rdb.setFailOnSet(0)
 	setupShortenEnv(t, rdb.addr(), "localhost:3000", "10")
 
-	app := newShortenApp()
+	app := newShortenApp(t)
 	resp := postShorten(t, app, `{"url":"https://example.com","short":"fail-save"}`)
 	defer resp.Body.Close()
 
@@ -382,7 +391,7 @@ func TestShortenAndResolve_EndToEnd(t *testing.T) {
 	rdb := startFakeRedis(t)
 	setupShortenEnv(t, rdb.addr(), "localhost:3000", "10")
 
-	app := newShortenApp()
+	app := newShortenApp(t)
 
 	createResp := postShorten(t, app, `{"url":"example.org/hello"}`)
 	defer createResp.Body.Close()
@@ -413,5 +422,47 @@ func TestShortenAndResolve_EndToEnd(t *testing.T) {
 	counter, ok := rdb.get(1, "counter")
 	if !ok || counter.val != "1" {
 		t.Errorf("DB 1 counter = (%q, %v), want (%q, true)", counter.val, ok, "1")
+	}
+}
+
+func TestHostedRedisUsesOneDatabase(t *testing.T) {
+	rdb := startFakeRedis(t)
+	setupShortenEnv(t, rdb.addr(), "go.curlz.xyz", "10")
+	t.Setenv("REDIS_URL", "redis://"+rdb.addr())
+	app := newShortenApp(t)
+
+	created := postShorten(t, app, `{"url":"https://example.org/hello#section","short":"counter","expiry":1}`)
+	created.Body.Close()
+	if created.StatusCode != fiber.StatusOK {
+		t.Fatalf("create status = %d, want 200", created.StatusCode)
+	}
+	resp, err := app.Test(httptest.NewRequest("GET", "/counter", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 301 || resp.Header.Get("Location") != "https://example.org/hello#section" ||
+		resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("redirect status = %d, headers = %v", resp.StatusCode, resp.Header)
+	}
+
+	for key, want := range map[string]string{
+		"link:counter":  "https://example.org/hello#section",
+		"quota:0.0.0.0": "9",
+		"stats:counter": "1",
+	} {
+		if got, ok := rdb.get(0, key); !ok || got.val != want {
+			t.Errorf("DB 0 key %q = %q, want %q", key, got.val, want)
+		}
+	}
+
+	rdb.set(0, "link:counter", "https://example.org/hello#section", time.Nanosecond)
+	expired, err := app.Test(httptest.NewRequest("GET", "/counter", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired.Body.Close()
+	if expired.StatusCode != 404 {
+		t.Fatalf("expired link status = %d, want 404", expired.StatusCode)
 	}
 }
