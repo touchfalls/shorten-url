@@ -79,6 +79,20 @@ func TestResolveURL_NotFound(t *testing.T) {
 	if _, ok := rdb.get(1, "counter"); ok {
 		t.Errorf("counter should not be created on 404")
 	}
+
+	htmlReq := httptest.NewRequest("GET", "/missing", nil)
+	htmlReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+	htmlResp, err := app.Test(htmlReq)
+	if err != nil {
+		t.Fatalf("html app.Test: %v", err)
+	}
+	defer htmlResp.Body.Close()
+	if htmlResp.StatusCode != fiber.StatusNotFound {
+		t.Fatalf("html status = %d, want 404", htmlResp.StatusCode)
+	}
+	if ct := htmlResp.Header.Get("Content-Type"); ct != fiber.MIMETextHTMLCharsetUTF8 {
+		t.Errorf("Content-Type = %q, want %q", ct, fiber.MIMETextHTMLCharsetUTF8)
+	}
 }
 
 // TestResolveURL_DatabaseError проверяет, что при отказе подключения к Redis

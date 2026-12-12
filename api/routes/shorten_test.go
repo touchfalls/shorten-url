@@ -205,11 +205,16 @@ func TestShortenURL_InvalidURL(t *testing.T) {
 	tests := []struct {
 		name    string
 		payload string
+		wantErr string
 	}{
-		{name: "пустой URL", payload: `{"url":""}`},
-		{name: "хост без точки", payload: `{"url":"http://localhost/test"}`},
-		{name: "неподдерживаемая схема ftp", payload: `{"url":"ftp://example.com/file"}`},
-		{name: "пробел в URL", payload: `{"url":"http://exa mple.com"}`},
+		{name: "пустой URL", payload: `{"url":""}`, wantErr: "invalid url"},
+		{name: "хост без точки", payload: `{"url":"http://localhost/test"}`, wantErr: "invalid url"},
+		{name: "неподдерживаемая схема ftp", payload: `{"url":"ftp://example.com/file"}`, wantErr: "invalid url"},
+		{name: "пробел в URL", payload: `{"url":"http://exa mple.com"}`, wantErr: "invalid url"},
+		{name: "фишинговый userinfo в URL", payload: `{"url":"https://gosuslugi.ru@evil.example/login"}`, wantErr: "invalid url"},
+		{name: "сырой IPv4 хост", payload: `{"url":"http://93.184.216.34/login"}`, wantErr: "restricted url host"},
+		{name: "анонимная зона .onion", payload: `{"url":"http://examplehiddenservice.onion/page"}`, wantErr: "restricted url host"},
+		{name: "анонимная зона .i2p", payload: `{"url":"http://eepsite.i2p/page"}`, wantErr: "restricted url host"},
 	}
 
 	for _, tt := range tests {
@@ -229,8 +234,8 @@ func TestShortenURL_InvalidURL(t *testing.T) {
 			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 				t.Fatalf("decode body: %v", err)
 			}
-			if body["error"] != "invalid url" {
-				t.Errorf("error = %q, want %q", body["error"], "invalid url")
+			if body["error"] != tt.wantErr {
+				t.Errorf("error = %q, want %q", body["error"], tt.wantErr)
 			}
 
 			// Квота инициализируется значением 10, но не декрементируется при ошибке валидации.

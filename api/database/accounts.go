@@ -2,6 +2,9 @@ package database
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"time"
 
@@ -10,15 +13,17 @@ import (
 )
 
 var (
-	ErrAliasTaken    = errors.New("short alias is already in use")
-	ErrLinkMissing   = errors.New("short link was not found or expired")
-	ErrQuotaExceeded = errors.New("link creation quota exceeded")
+	ErrAliasTaken     = errors.New("short alias is already in use")
+	ErrLinkMissing    = errors.New("short link was not found or expired")
+	ErrSessionMissing = errors.New("admin session not found or expired")
 )
+
+const AdminSessionDuration = 7 * 24 * time.Hour
 
 const accountSchema = `
 CREATE TABLE IF NOT EXISTS curly_links (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    owner_id text NOT NULL,
+    owner_id text NOT NULL DEFAULT '',
     alias text NOT NULL,
     target text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
@@ -26,14 +31,27 @@ CREATE TABLE IF NOT EXISTS curly_links (
     clicks bigint NOT NULL DEFAULT 0,
     current_alias boolean NOT NULL DEFAULT true
 );
+ALTER TABLE curly_links ALTER COLUMN owner_id SET DEFAULT '';
 ALTER TABLE curly_links ADD COLUMN IF NOT EXISTS blocked boolean NOT NULL DEFAULT false;
+ALTER TABLE curly_links ADD COLUMN IF NOT EXISTS disabled_at timestamptz;
+ALTER TABLE curly_links ADD COLUMN IF NOT EXISTS manage_token_hash bytea;
 CREATE UNIQUE INDEX IF NOT EXISTS curly_links_alias ON curly_links (alias) WHERE current_alias;
-CREATE INDEX IF NOT EXISTS curly_links_owner ON curly_links (owner_id, id DESC);
-CREATE INDEX IF NOT EXISTS curly_links_owner_recent ON curly_links (owner_id, created_at);
+
+CREATE TABLE IF NOT EXISTS curly_admin_sessions (
+    token_hash bytea PRIMARY KEY,
+    expires_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS curly_admin_sessions_expires ON curly_admin_sessions (expires_at);
 `
 
 type Accounts struct {
 	pool *pgxpool.Pool
+}
+
+type CreatedLink struct {
+	ID          int64
+	ManageToken string
 }
 
 type LinkStats struct {
@@ -44,7 +62,7 @@ type LinkStats struct {
 	Clicks    int64     `json:"clicks"`
 	Active    bool      `json:"active"`
 	Blocked   bool      `json:"blocked"`
-	OwnerID   string    `json:"owner_id,omitempty"`
+	Disabled  bool      `json:"disabled,omitempty"`
 }
 
 type Dashboard struct {
@@ -54,11 +72,6 @@ type Dashboard struct {
 	Blocked int64       `json:"blocked,omitempty"`
 	Clicks  int64       `json:"clicks"`
 	Next    int64       `json:"next"`
-}
-
-type Allowance struct {
-	Remaining int
-	Reset     time.Duration
 }
 
 func OpenAccounts(ctx context.Context, dsn string) (*Accounts, error) {
@@ -92,54 +105,117 @@ func (a *Accounts) Close() {
 	a.pool.Close()
 }
 
-func (a *Accounts) Create(ctx context.Context, owner, alias, target string, expiry time.Duration, quota int) (Allowance, error) {
-	var allowance Allowance
-	err := pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
-		// Serialize creation for this owner so simultaneous requests share one quota.
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", owner); err != nil {
-			return err
-		}
-		var used int
-		var resetSeconds int64
-		err := tx.QueryRow(ctx, `
-			SELECT count(*), coalesce(ceil(extract(epoch FROM min(created_at) + interval '30 minutes' - now())), 1800)::bigint
-			FROM curly_links WHERE owner_id = $1 AND created_at > now() - interval '30 minutes'
-		`, owner).Scan(&used, &resetSeconds)
-		if err != nil {
-			return err
-		}
-		allowance = Allowance{Remaining: max(0, quota-used), Reset: time.Duration(resetSeconds) * time.Second}
-		if allowance.Remaining == 0 {
-			return ErrQuotaExceeded
-		}
+func randomToken() (string, []byte, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", nil, err
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw)
+	sum := sha256.Sum256([]byte(token))
+	return token, sum[:], nil
+}
 
-		// Retire the expired alias while keeping its history visible to the original owner.
+func hashToken(token string) []byte {
+	sum := sha256.Sum256([]byte(token))
+	return sum[:]
+}
+
+func (a *Accounts) CreateAdminSession(ctx context.Context) (string, error) {
+	token, hash, err := randomToken()
+	if err != nil {
+		return "", err
+	}
+	err = pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
+		_, _ = tx.Exec(ctx, "DELETE FROM curly_admin_sessions WHERE expires_at <= now()")
+		_, err := tx.Exec(ctx, `
+			INSERT INTO curly_admin_sessions (token_hash, expires_at)
+			VALUES ($1, now() + $2::bigint * interval '1 second')
+		`, hash, int64(AdminSessionDuration/time.Second))
+		return err
+	})
+	return token, err
+}
+
+func (a *Accounts) VerifyAdminSession(ctx context.Context, token string) error {
+	if token == "" || len(token) > 256 {
+		return ErrSessionMissing
+	}
+	var exists int
+	err := a.pool.QueryRow(ctx, `
+		SELECT 1 FROM curly_admin_sessions WHERE token_hash = $1 AND expires_at > now()
+	`, hashToken(token)).Scan(&exists)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrSessionMissing
+	}
+	return err
+}
+
+func (a *Accounts) DeleteAdminSession(ctx context.Context, token string) error {
+	if token == "" || len(token) > 256 {
+		return nil
+	}
+	_, err := a.pool.Exec(ctx, "DELETE FROM curly_admin_sessions WHERE token_hash = $1", hashToken(token))
+	return err
+}
+
+func (a *Accounts) Create(ctx context.Context, alias, target string, expiry time.Duration) (CreatedLink, error) {
+	token, tokenHash, err := randomToken()
+	if err != nil {
+		return CreatedLink{}, err
+	}
+	var created CreatedLink
+	err = pgx.BeginFunc(ctx, a.pool, func(tx pgx.Tx) error {
+		// Retire expired aliases so they can be reused without deleting moderation history.
 		if _, err := tx.Exec(ctx, `
 			UPDATE curly_links SET current_alias = false WHERE alias = $1 AND current_alias AND expires_at <= now()
 		`, alias); err != nil {
 			return err
 		}
-		inserted, err := tx.Exec(ctx, `
-			INSERT INTO curly_links (owner_id, alias, target, expires_at)
-			VALUES ($1, $2, $3, now() + $4::bigint * interval '1 second')
+		err := tx.QueryRow(ctx, `
+			INSERT INTO curly_links (owner_id, alias, target, expires_at, manage_token_hash)
+			VALUES ('', $1, $2, now() + $3::bigint * interval '1 second', $4)
 			ON CONFLICT (alias) WHERE current_alias DO NOTHING
-		`, owner, alias, target, int64(expiry/time.Second))
-		if err != nil {
-			return err
-		}
-		if inserted.RowsAffected() == 0 {
+			RETURNING id
+		`, alias, target, int64(expiry/time.Second), tokenHash).Scan(&created.ID)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrAliasTaken
 		}
-		allowance.Remaining--
-		return nil
+		return err
 	})
-	return allowance, err
+	if err != nil {
+		return CreatedLink{}, err
+	}
+	created.ManageToken = token
+	return created, nil
+}
+
+func (a *Accounts) DisableByToken(ctx context.Context, id int64, token string) error {
+	if token == "" || len(token) > 256 {
+		return ErrLinkMissing
+	}
+	updated, err := a.pool.Exec(ctx, `
+		UPDATE curly_links
+		SET disabled_at = now(), current_alias = false
+		WHERE id = $1
+		  AND manage_token_hash = $2
+		  AND current_alias
+		  AND NOT blocked
+		  AND disabled_at IS NULL
+		  AND expires_at > now()
+	`, id, hashToken(token))
+	if err != nil {
+		return err
+	}
+	if updated.RowsAffected() == 0 {
+		return ErrLinkMissing
+	}
+	return nil
 }
 
 func (a *Accounts) Resolve(ctx context.Context, alias string, count bool) (string, error) {
-	statement := "SELECT target FROM curly_links WHERE alias = $1 AND current_alias AND NOT blocked AND expires_at > now()"
+	statement := "SELECT target FROM curly_links WHERE alias = $1 AND current_alias AND NOT blocked AND disabled_at IS NULL AND expires_at > now()"
 	if count {
-		statement = "UPDATE curly_links SET clicks = clicks + 1 WHERE alias = $1 AND current_alias AND NOT blocked AND expires_at > now() RETURNING target"
+		statement = "UPDATE curly_links SET clicks = clicks + 1 WHERE alias = $1 AND current_alias AND NOT blocked AND disabled_at IS NULL AND expires_at > now() RETURNING target"
 	}
 	var target string
 	err := a.pool.QueryRow(ctx, statement, alias).Scan(&target)
@@ -149,45 +225,12 @@ func (a *Accounts) Resolve(ctx context.Context, alias string, count bool) (strin
 	return target, err
 }
 
-func (a *Accounts) Dashboard(ctx context.Context, owner string, before int64) (Dashboard, error) {
-	const pageSize = 25
-	result := Dashboard{Links: make([]LinkStats, 0, pageSize+1)}
-	err := a.pool.QueryRow(ctx, `
-		SELECT count(*), count(*) FILTER (WHERE current_alias AND NOT blocked AND expires_at > now()), coalesce(sum(clicks), 0)::bigint
-		FROM curly_links WHERE owner_id = $1
-	`, owner).Scan(&result.Total, &result.Active, &result.Clicks)
-	if err != nil {
-		return result, err
-	}
-	rows, err := a.pool.Query(ctx, `
-		SELECT id, alias, target, expires_at, clicks, current_alias AND NOT blocked AND expires_at > now(), blocked
-		FROM curly_links WHERE owner_id = $1 AND ($2::bigint = 0 OR id < $2)
-		ORDER BY id DESC LIMIT $3
-	`, owner, before, pageSize+1)
-	if err != nil {
-		return result, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var link LinkStats
-		if err := rows.Scan(&link.ID, &link.Alias, &link.URL, &link.ExpiresAt, &link.Clicks, &link.Active, &link.Blocked); err != nil {
-			return result, err
-		}
-		result.Links = append(result.Links, link)
-	}
-	if len(result.Links) > pageSize {
-		result.Links = result.Links[:pageSize]
-		result.Next = result.Links[pageSize-1].ID
-	}
-	return result, rows.Err()
-}
-
 func (a *Accounts) ModerationLinks(ctx context.Context, before int64, status, query string) (Dashboard, error) {
 	const pageSize = 25
 	result := Dashboard{Links: make([]LinkStats, 0, pageSize+1)}
 	err := a.pool.QueryRow(ctx, `
 		SELECT count(*),
-		       count(*) FILTER (WHERE current_alias AND NOT blocked AND expires_at > now()),
+		       count(*) FILTER (WHERE current_alias AND NOT blocked AND disabled_at IS NULL AND expires_at > now()),
 		       count(*) FILTER (WHERE blocked),
 		       coalesce(sum(clicks), 0)::bigint
 		FROM curly_links
@@ -196,12 +239,13 @@ func (a *Accounts) ModerationLinks(ctx context.Context, before int64, status, qu
 		return result, err
 	}
 	rows, err := a.pool.Query(ctx, `
-		SELECT id, owner_id, alias, target, expires_at, clicks,
-		       current_alias AND NOT blocked AND expires_at > now(), blocked
+		SELECT id, alias, target, expires_at, clicks,
+		       current_alias AND NOT blocked AND disabled_at IS NULL AND expires_at > now(),
+		       blocked, disabled_at IS NOT NULL
 		FROM curly_links
 		WHERE ($1::bigint = 0 OR id < $1)
-		  AND ($2 = '' OR ($2 = 'active' AND current_alias AND NOT blocked AND expires_at > now()) OR ($2 = 'blocked' AND blocked))
-		  AND ($3 = '' OR strpos(lower(alias), lower($3)) > 0 OR strpos(lower(target), lower($3)) > 0 OR strpos(lower(owner_id), lower($3)) > 0)
+		  AND ($2 = '' OR ($2 = 'active' AND current_alias AND NOT blocked AND disabled_at IS NULL AND expires_at > now()) OR ($2 = 'blocked' AND blocked))
+		  AND ($3 = '' OR strpos(lower(alias), lower($3)) > 0 OR strpos(lower(target), lower($3)) > 0)
 		ORDER BY id DESC LIMIT $4
 	`, before, status, query, pageSize+1)
 	if err != nil {
@@ -210,7 +254,7 @@ func (a *Accounts) ModerationLinks(ctx context.Context, before int64, status, qu
 	defer rows.Close()
 	for rows.Next() {
 		var link LinkStats
-		if err := rows.Scan(&link.ID, &link.OwnerID, &link.Alias, &link.URL, &link.ExpiresAt, &link.Clicks, &link.Active, &link.Blocked); err != nil {
+		if err := rows.Scan(&link.ID, &link.Alias, &link.URL, &link.ExpiresAt, &link.Clicks, &link.Active, &link.Blocked, &link.Disabled); err != nil {
 			return result, err
 		}
 		result.Links = append(result.Links, link)

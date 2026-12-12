@@ -8,6 +8,8 @@ services:
       APP_PORT: ":3000"
       DB_ADDR: "preview-db:6379"
       DOMAIN: "localhost:${CURLY_LOCAL_PORT:-13001}"
+      CURLY_OPERATOR_NAME: "${CURLY_OPERATOR_NAME:-}"
+      CURLY_CONTACT_EMAIL: "${CURLY_CONTACT_EMAIL:-}"
     ports:
       - "127.0.0.1:${CURLY_VPS_PORT:-18083}:3000"
     depends_on:
@@ -29,22 +31,16 @@ services:
     cpus: 0.25
 
   api:
-    profiles: [public]
+    profiles: [public, tunnel]
     image: ${CURLY_IMAGE:-curly-vps:local}
-    command:
-      - sh
-      - -ec
-      - |
-        case "$$CLERK_PUBLISHABLE_KEY" in
-          pk_live_*) exec ./main ;;
-          *) echo "Public curly requires a live Clerk key" >&2; exit 1 ;;
-        esac
     environment:
       APP_PORT: ":3000"
       DOMAIN: "${CURLY_DOMAIN:-go.curlz.xyz}"
-      CLERK_ORIGIN: "https://${CURLY_DOMAIN:-go.curlz.xyz}"
-      CLERK_PUBLISHABLE_KEY: "${CLERK_PUBLISHABLE_KEY:-required}"
-      CURLY_ADMIN_USER_ID: "${CURLY_ADMIN_USER_ID:-}"
+      CURLY_ORIGIN: "https://${CURLY_DOMAIN:-go.curlz.xyz}"
+      CURLY_ADMIN_PASSWORD: "${CURLY_ADMIN_PASSWORD:-}"
+      CURLY_OPERATOR_NAME: "${CURLY_OPERATOR_NAME:-}"
+      CURLY_CONTACT_EMAIL: "${CURLY_CONTACT_EMAIL:-}"
+      CURLY_PROXY_HEADER: "${CURLY_PROXY_HEADER:-X-Forwarded-For}"
       DATABASE_URL: "${DATABASE_URL:-}"
     depends_on:
       postgres:
@@ -60,7 +56,7 @@ services:
     cpus: 0.75
 
   postgres:
-    profiles: [public]
+    profiles: [public, tunnel]
     image: postgres:17-alpine
     environment:
       POSTGRES_DB: curly
@@ -78,8 +74,46 @@ services:
     mem_limit: 384m
     cpus: 0.75
 
-  tunnel:
+  caddy:
     profiles: [public]
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      CURLY_DOMAIN: "${CURLY_DOMAIN:-go.curlz.xyz}"
+    command:
+      - sh
+      - -ec
+      - |
+        cat <<'EOF' >/tmp/Caddyfile
+        {$CURLY_DOMAIN} {
+          encode zstd gzip
+          header {
+            Strict-Transport-Security "max-age=31536000; includeSubDomains"
+            X-Content-Type-Options "nosniff"
+            X-Frame-Options "DENY"
+            Referrer-Policy "no-referrer"
+            -Server
+          }
+          reverse_proxy api:3000
+        }
+        EOF
+        exec caddy run --config /tmp/Caddyfile --adapter caddyfile
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [edge]
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.5
+
+  tunnel:
+    profiles: [tunnel]
     image: cloudflare/cloudflared:latest
     command: ["tunnel", "--no-autoupdate", "--protocol", "http2", "run", "--token-file", "/run/secrets/tunnel_token"]
     secrets: [tunnel_token]
@@ -100,6 +134,8 @@ networks:
 volumes:
   preview-data:
   postgres-data:
+  caddy-data:
+  caddy-config:
 
 secrets:
   tunnel_token:

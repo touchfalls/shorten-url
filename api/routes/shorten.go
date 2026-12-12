@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"math"
+	"net"
 	"net/url"
 	"regexp"
 	"shorten-url/api/database"
@@ -45,6 +46,15 @@ type response struct {
 	XRateLimitReset time.Duration `json:"rate_limit_reset"`
 }
 
+func hasRestrictedHostSuffix(host string) bool {
+	for _, suffix := range []string{".onion", ".i2p", ".local", ".localhost", ".internal", ".arpa"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 func readShortenRequest(c fiber.Ctx, domain string) (request, *fiber.Error) {
 	var body request
 	if err := c.Bind().Body(&body); err != nil {
@@ -57,8 +67,15 @@ func readShortenRequest(c fiber.Ctx, domain string) (request, *fiber.Error) {
 	}
 
 	u, err := url.Parse(body.URL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !strings.Contains(u.Hostname(), ".") {
+	host := ""
+	if err == nil {
+		host = strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	}
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || !strings.Contains(host, ".") {
 		return body, fiber.NewError(fiber.StatusBadRequest, "invalid url")
+	}
+	if net.ParseIP(host) != nil || hasRestrictedHostSuffix(host) {
+		return body, fiber.NewError(fiber.StatusBadRequest, "restricted url host")
 	}
 
 	if !helpers.RemoveDomainError(body.URL, domain) {
