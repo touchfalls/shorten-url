@@ -1,19 +1,35 @@
 package routes
 
 import (
+	"cmp"
+	"errors"
+	"math"
 	"net/url"
-	"os"
+	"regexp"
 	"shorten-url/api/database"
 	"shorten-url/api/helpers"
-	"strconv"
 	"strings"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"github.com/go-redis/redis/v8"
 	"github.com/gofiber/fiber/v3"
 )
+
+const quotaWindow = 30 * time.Minute
+
+var shortName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+type Handler struct {
+	store  *database.Store
+	domain string
+	quota  string
+	owner  string
+}
+
+func New(store *database.Store, domain, quota, owner string) Handler {
+	return Handler{store: store, domain: domain, quota: quota, owner: owner}
+}
 
 type request struct {
 	URL         string        `json:"url"`
@@ -29,98 +45,86 @@ type response struct {
 	XRateLimitReset time.Duration `json:"rate_limit_reset"`
 }
 
-func ShortenURL(c fiber.Ctx) error {
-	body := new(request)
-	if err := c.Bind().Body(body); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "cannot parse json"})
+func readShortenRequest(c fiber.Ctx, domain string) (request, *fiber.Error) {
+	var body request
+	if err := c.Bind().Body(&body); err != nil {
+		return body, fiber.NewError(fiber.StatusBadRequest, "cannot parse json")
 	}
 
-	// implement rate limiting
-
-	r2 := database.CreateClient(1)
-	defer r2.Close()
-	val, err := r2.Get(database.Ctx, c.IP()).Result()
-	if err == redis.Nil {
-		_ = r2.Set(database.Ctx, c.IP(), os.Getenv("API_QUOTA"), 30*60*time.Second).Err()
-	} else if err != nil { // now if service couldn't connect to db we're sendind the error
-	 	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error":"cannot connect to database",
-		})
-	}else { 	// if we found an IP in database we decrementing API_QUOTA by 1
-				// and if API_QUOTA less than 0 then we return Rate limit exceeded error
-		valInt, _ := strconv.Atoi(val)
-		if valInt <= 0 {
-			limit, _ := r2.TTL(database.Ctx, c.IP()).Result()
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
-				"error":"Rate limit exceeded",
-				"rate_limit_reset": limit / time.Nanosecond / time.Minute,
-			})
-		}
-	}
-
-	// enforce https, ssl
-	if body.URL != ""{
+	body.URL = strings.TrimSpace(body.URL)
+	if body.URL != "" {
 		body.URL = helpers.EnforceHTTP(body.URL)
 	}
 
-
-	// check if the input is an actual url
-	u, err := url.ParseRequestURI(body.URL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || !strings.Contains(u.Host, "."){
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid url"})
+	u, err := url.Parse(body.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !strings.Contains(u.Hostname(), ".") {
+		return body, fiber.NewError(fiber.StatusBadRequest, "invalid url")
 	}
 
-	// check for domain error
-
-	if !helpers.RemoveDomainError(body.URL){
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error":"you can't hack system"})
+	if !helpers.RemoveDomainError(body.URL, domain) {
+		return body, fiber.NewError(fiber.StatusServiceUnavailable, "you can't hack system")
 	}
 
-
-	var id string // variable to find a CustomShort url from an user
-	if body.CustomShort == ""{
-		id = uuid.New().String()[:6]
-	} else {
-		id = body.CustomShort
+	if body.CustomShort != "" && !shortName.MatchString(body.CustomShort) {
+		return body, fiber.NewError(fiber.StatusBadRequest, "invalid short")
 	}
-
-	r := database.CreateClient(0)
-	defer r.Close()
-
-	val, _ = r.Get(database.Ctx, id).Result()
-	if val != "" {
-		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
-			"error":"URL custom short is already in use",
-		})
-	}
-
 	if body.Expiry <= 0 {
 		body.Expiry = 24
 	}
-	err = r.Set(database.Ctx, id, body.URL, body.Expiry * 3600*time.Second).Err()
+	if body.Expiry > math.MaxInt64/time.Hour {
+		return body, fiber.NewError(fiber.StatusBadRequest, "invalid expiry")
+	}
+	return body, nil
+}
+
+func (h Handler) ShortenURL(c fiber.Ctx) error {
+	body, validation := readShortenRequest(c, h.domain)
+	if validation != nil {
+		return c.Status(validation.Code).JSON(fiber.Map{"error": validation.Message})
+	}
+	id := body.CustomShort
+	ctx := c.Context()
+	quotaKey := h.store.QuotaKey(cmp.Or(h.owner, c.IP()))
+	stats := h.store.Stats
+	available, err := stats.Get(ctx, quotaKey).Int()
+	if errors.Is(err, redis.Nil) {
+		_, err = stats.SetNX(ctx, quotaKey, h.quota, quotaWindow).Result()
+		if err == nil {
+			available, err = stats.Get(ctx, quotaKey).Int()
+		}
+	}
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": "Unable to connect to server",
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "cannot connect to database"})
+	}
+	if available <= 0 {
+		ttl, _ := stats.TTL(ctx, quotaKey).Result()
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error":            "Rate limit exceeded",
+			"rate_limit_reset": max(0, ttl/time.Minute),
 		})
 	}
 
-	resp := response{
-		URL: 				body.URL,
-		CustomShort: 		body.CustomShort,
-		Expiry: 			body.Expiry,
-		XRateRemaining: 	10,
-		XRateLimitReset: 	30,
+	if id == "" {
+		id = uuid.New().String()[:6]
+	}
+	saved, err := h.store.Links.SetNX(ctx, h.store.LinkKey(id), body.URL, body.Expiry*time.Hour).Result()
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Unable to connect to server"})
+	}
+	if !saved {
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "URL custom short is already in use"})
 	}
 
-	r2.Decr(database.Ctx, c.IP())
-
-	val, _ = r2.Get(database.Ctx, c.IP()).Result()
-	resp.XRateRemaining, _ = strconv.Atoi(val)
-
-	ttl, _ := r2.TTL(database.Ctx, c.IP()).Result()
-	resp.XRateLimitReset = ttl / time.Nanosecond / time.Minute
-
-	resp.CustomShort = os.Getenv("DOMAIN") + "/" + id
-
-	return c.Status(fiber.StatusOK).JSON(resp)
+	remaining, err := stats.Decr(ctx, quotaKey).Result()
+	if err != nil {
+		remaining = int64(available - 1)
+	}
+	ttl, _ := stats.TTL(ctx, quotaKey).Result()
+	return c.JSON(response{
+		URL:             body.URL,
+		CustomShort:     h.domain + "/" + id,
+		Expiry:          body.Expiry,
+		XRateRemaining:  int(max(0, remaining)),
+		XRateLimitReset: max(0, ttl/time.Minute),
+	})
 }

@@ -11,6 +11,11 @@ services:
       APP_PORT: "${APP_PORT:-:3000}"
       DOMAIN: "${DOMAIN:-localhost:3000}"
       API_QUOTA: "${API_QUOTA:-10}"
+      CURLZ_USERNAME: "${CURLZ_USERNAME:-}"
+      CURLZ_PASSWORD: "${CURLZ_PASSWORD:-}"
+      CLERK_PUBLISHABLE_KEY: "${CLERK_PUBLISHABLE_KEY:-}"
+      CLERK_ORIGIN: "${CLERK_ORIGIN:-}"
+      DATABASE_URL: "${DATABASE_URL:-}"
     depends_on:
       - db
   db:

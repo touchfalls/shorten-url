@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: curlz
+    runtime: docker
+    plan: free
+    region: frankfurt
+    branch: deploy/curlz
+    dockerfilePath: ./api/Dockerfile
+    dockerContext: .
+    healthCheckPath: /_curlz/health
+    envVars:
+      - key: DOMAIN
+        value: go.curlz.xyz
+      - key: CLERK_PUBLISHABLE_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false

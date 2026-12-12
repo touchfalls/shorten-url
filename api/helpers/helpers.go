@@ -1,29 +1,33 @@
 package helpers
 
 import (
-	"os"
+	"net/url"
 	"strings"
 )
 
 func EnforceHTTP(url string) string {
-	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url,"https://"){
+	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
 		return "http://" + url
 	}
 	return url
 }
 
-func RemoveDomainError(url string) bool {
-	if url == os.Getenv("DOMAIN") {
-		return false
+func RemoveDomainError(rawURL, domain string) bool {
+	destination, err := url.Parse(EnforceHTTP(rawURL))
+	if err != nil {
+		return true
 	}
-
-	newURL := strings.Replace(url, "http://", "", 1)
-	newURL = strings.Replace(newURL, "https://", "", 1)
-	newURL = strings.Replace(newURL, "www.", "", 1)
-	newURL = strings.Split(newURL, "/")[0]
-
-	if newURL == os.Getenv("DOMAIN") {
-		return false
+	host := strings.TrimPrefix(strings.ToLower(destination.Hostname()), "www.")
+	host = strings.TrimSuffix(host, ".")
+	target, err := url.Parse("http://" + domain)
+	if err != nil {
+		return true
 	}
-	return true
+	if !strings.EqualFold(host, target.Hostname()) {
+		return true
+	}
+	if target.Port() != "" {
+		return destination.Port() != target.Port()
+	}
+	return destination.Port() != "" && destination.Port() != "80" && destination.Port() != "443"
 }
