@@ -66,12 +66,17 @@ func setupRoutes(app *fiber.App, handler routes.Handler, domain, user, password 
 	app.Get("/:url", handler.ResolveURL)
 }
 
-func setupAccounts(app *fiber.App, handler routes.AccountHandler, key string, auth fiber.Handler) {
+func setupAccounts(app *fiber.App, handler routes.AccountHandler, key, adminID string, auth fiber.Handler) {
 	setupShell(app, key)
 	app.Get("/", home)
 	app.Get("/_curlz/links", home)
+	app.Get("/_curlz/admin", home)
 	app.Post("/api/v1", auth, handler.ShortenURL)
 	app.Get("/api/v1/links", auth, handler.Dashboard)
+	admin := routes.RequireAdmin(adminID)
+	app.Get("/api/v1/admin/access", auth, admin, func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusNoContent) })
+	app.Get("/api/v1/admin/links", auth, admin, handler.ModerationLinks)
+	app.Post("/api/v1/admin/links/:id/:action", auth, admin, handler.ModerateLink)
 	app.Get("/:url", handler.ResolveURL)
 }
 
@@ -119,7 +124,7 @@ func run() error {
 		if !hosted {
 			origin = cmp.Or(os.Getenv("CLERK_ORIGIN"), "http://"+domain)
 		}
-		setupAccounts(app, routes.NewAccountHandler(store, domain, count), publishableKey, clerkAuth(issuer, origin))
+		setupAccounts(app, routes.NewAccountHandler(store, domain, count), publishableKey, os.Getenv("CURLY_ADMIN_USER_ID"), clerkAuth(issuer, origin))
 		return app.Listen(port)
 	}
 

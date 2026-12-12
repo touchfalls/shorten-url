@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS curly_links (
     clicks bigint NOT NULL DEFAULT 0,
     current_alias boolean NOT NULL DEFAULT true
 );
+ALTER TABLE curly_links ADD COLUMN IF NOT EXISTS blocked boolean NOT NULL DEFAULT false;
 CREATE UNIQUE INDEX IF NOT EXISTS curly_links_alias ON curly_links (alias) WHERE current_alias;
 CREATE INDEX IF NOT EXISTS curly_links_owner ON curly_links (owner_id, id DESC);
 CREATE INDEX IF NOT EXISTS curly_links_owner_recent ON curly_links (owner_id, created_at);
@@ -42,14 +43,17 @@ type LinkStats struct {
 	ExpiresAt time.Time `json:"expires_at"`
 	Clicks    int64     `json:"clicks"`
 	Active    bool      `json:"active"`
+	Blocked   bool      `json:"blocked"`
+	OwnerID   string    `json:"owner_id,omitempty"`
 }
 
 type Dashboard struct {
-	Links  []LinkStats `json:"links"`
-	Total  int64       `json:"total"`
-	Active int64       `json:"active"`
-	Clicks int64       `json:"clicks"`
-	Next   int64       `json:"next"`
+	Links   []LinkStats `json:"links"`
+	Total   int64       `json:"total"`
+	Active  int64       `json:"active"`
+	Blocked int64       `json:"blocked,omitempty"`
+	Clicks  int64       `json:"clicks"`
+	Next    int64       `json:"next"`
 }
 
 type Allowance struct {
@@ -133,9 +137,9 @@ func (a *Accounts) Create(ctx context.Context, owner, alias, target string, expi
 }
 
 func (a *Accounts) Resolve(ctx context.Context, alias string, count bool) (string, error) {
-	statement := "SELECT target FROM curly_links WHERE alias = $1 AND current_alias AND expires_at > now()"
+	statement := "SELECT target FROM curly_links WHERE alias = $1 AND current_alias AND NOT blocked AND expires_at > now()"
 	if count {
-		statement = "UPDATE curly_links SET clicks = clicks + 1 WHERE alias = $1 AND current_alias AND expires_at > now() RETURNING target"
+		statement = "UPDATE curly_links SET clicks = clicks + 1 WHERE alias = $1 AND current_alias AND NOT blocked AND expires_at > now() RETURNING target"
 	}
 	var target string
 	err := a.pool.QueryRow(ctx, statement, alias).Scan(&target)
@@ -149,14 +153,14 @@ func (a *Accounts) Dashboard(ctx context.Context, owner string, before int64) (D
 	const pageSize = 25
 	result := Dashboard{Links: make([]LinkStats, 0, pageSize+1)}
 	err := a.pool.QueryRow(ctx, `
-		SELECT count(*), count(*) FILTER (WHERE current_alias AND expires_at > now()), coalesce(sum(clicks), 0)::bigint
+		SELECT count(*), count(*) FILTER (WHERE current_alias AND NOT blocked AND expires_at > now()), coalesce(sum(clicks), 0)::bigint
 		FROM curly_links WHERE owner_id = $1
 	`, owner).Scan(&result.Total, &result.Active, &result.Clicks)
 	if err != nil {
 		return result, err
 	}
 	rows, err := a.pool.Query(ctx, `
-		SELECT id, alias, target, expires_at, clicks, current_alias AND expires_at > now()
+		SELECT id, alias, target, expires_at, clicks, current_alias AND NOT blocked AND expires_at > now(), blocked
 		FROM curly_links WHERE owner_id = $1 AND ($2::bigint = 0 OR id < $2)
 		ORDER BY id DESC LIMIT $3
 	`, owner, before, pageSize+1)
@@ -166,7 +170,7 @@ func (a *Accounts) Dashboard(ctx context.Context, owner string, before int64) (D
 	defer rows.Close()
 	for rows.Next() {
 		var link LinkStats
-		if err := rows.Scan(&link.ID, &link.Alias, &link.URL, &link.ExpiresAt, &link.Clicks, &link.Active); err != nil {
+		if err := rows.Scan(&link.ID, &link.Alias, &link.URL, &link.ExpiresAt, &link.Clicks, &link.Active, &link.Blocked); err != nil {
 			return result, err
 		}
 		result.Links = append(result.Links, link)
@@ -176,4 +180,58 @@ func (a *Accounts) Dashboard(ctx context.Context, owner string, before int64) (D
 		result.Next = result.Links[pageSize-1].ID
 	}
 	return result, rows.Err()
+}
+
+func (a *Accounts) ModerationLinks(ctx context.Context, before int64, status, query string) (Dashboard, error) {
+	const pageSize = 25
+	result := Dashboard{Links: make([]LinkStats, 0, pageSize+1)}
+	err := a.pool.QueryRow(ctx, `
+		SELECT count(*),
+		       count(*) FILTER (WHERE current_alias AND NOT blocked AND expires_at > now()),
+		       count(*) FILTER (WHERE blocked),
+		       coalesce(sum(clicks), 0)::bigint
+		FROM curly_links
+	`).Scan(&result.Total, &result.Active, &result.Blocked, &result.Clicks)
+	if err != nil {
+		return result, err
+	}
+	rows, err := a.pool.Query(ctx, `
+		SELECT id, owner_id, alias, target, expires_at, clicks,
+		       current_alias AND NOT blocked AND expires_at > now(), blocked
+		FROM curly_links
+		WHERE ($1::bigint = 0 OR id < $1)
+		  AND ($2 = '' OR ($2 = 'active' AND current_alias AND NOT blocked AND expires_at > now()) OR ($2 = 'blocked' AND blocked))
+		  AND ($3 = '' OR strpos(lower(alias), lower($3)) > 0 OR strpos(lower(target), lower($3)) > 0 OR strpos(lower(owner_id), lower($3)) > 0)
+		ORDER BY id DESC LIMIT $4
+	`, before, status, query, pageSize+1)
+	if err != nil {
+		return result, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var link LinkStats
+		if err := rows.Scan(&link.ID, &link.OwnerID, &link.Alias, &link.URL, &link.ExpiresAt, &link.Clicks, &link.Active, &link.Blocked); err != nil {
+			return result, err
+		}
+		result.Links = append(result.Links, link)
+	}
+	if err := rows.Err(); err != nil {
+		return result, err
+	}
+	if len(result.Links) > pageSize {
+		result.Links = result.Links[:pageSize]
+		result.Next = result.Links[pageSize-1].ID
+	}
+	return result, nil
+}
+
+func (a *Accounts) SetBlocked(ctx context.Context, id int64, blocked bool) error {
+	result, err := a.pool.Exec(ctx, "UPDATE curly_links SET blocked = $2 WHERE id = $1", id, blocked)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return ErrLinkMissing
+	}
+	return nil
 }

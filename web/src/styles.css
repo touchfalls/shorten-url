@@ -297,6 +297,24 @@ a, .text-button { text-underline-offset: .2em; }
 .link-count { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .link-count strong { color: #202b25; }
 .dashboard button:disabled { opacity: .65; cursor: wait; }
+.inline-button { min-height: 0; }
+.moderation-controls { display: grid; gap: .625rem; margin: 1.25rem 0 .75rem; }
+.filter-pills { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; font-size: .875rem; }
+.filter-pill {
+  min-height: 2.25rem;
+  padding: .375rem .75rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--muted);
+  font-weight: 600;
+}
+.filter-pill:hover { color: var(--accent); border-color: var(--accent); }
+.filter-pill[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--paper);
+}
 
 @media (max-width: 480px) {
   .dashboard { padding-top: 2rem; }

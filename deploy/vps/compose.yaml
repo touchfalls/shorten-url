@@ -44,6 +44,7 @@ services:
       DOMAIN: "${CURLY_DOMAIN:-go.curlz.xyz}"
       CLERK_ORIGIN: "https://${CURLY_DOMAIN:-go.curlz.xyz}"
       CLERK_PUBLISHABLE_KEY: "${CLERK_PUBLISHABLE_KEY:-required}"
+      CURLY_ADMIN_USER_ID: "${CURLY_ADMIN_USER_ID:-}"
       DATABASE_URL: "${DATABASE_URL:-}"
     depends_on:
       postgres:
