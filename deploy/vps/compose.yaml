@@ -44,6 +44,7 @@ services:
       DOMAIN: "${CURLY_DOMAIN:-go.curlz.xyz}"
       CLERK_ORIGIN: "https://${CURLY_DOMAIN:-go.curlz.xyz}"
       CLERK_PUBLISHABLE_KEY: "${CLERK_PUBLISHABLE_KEY:-required}"
+      CURLY_ADMIN_USER_ID: "${CURLY_ADMIN_USER_ID:-}"
       DATABASE_URL: "${DATABASE_URL:-}"
     depends_on:
       postgres:
@@ -80,7 +81,7 @@ services:
   tunnel:
     profiles: [public]
     image: cloudflare/cloudflared:latest
-    command: ["tunnel", "--no-autoupdate", "run", "--token-file", "/run/secrets/tunnel_token"]
+    command: ["tunnel", "--no-autoupdate", "--protocol", "http2", "run", "--token-file", "/run/secrets/tunnel_token"]
     secrets: [tunnel_token]
     depends_on:
       api:

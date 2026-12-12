@@ -5,6 +5,7 @@ import (
 	"errors"
 	"mime"
 	"strconv"
+	"strings"
 	"time"
 	"uuid"
 
@@ -17,6 +18,17 @@ type accountSubjectKey struct{}
 
 func SetAccountSubject(c fiber.Ctx, subject string) {
 	c.Locals(accountSubjectKey{}, subject)
+}
+
+func RequireAdmin(adminID string) fiber.Handler {
+	adminID = strings.TrimSpace(adminID)
+	return func(c fiber.Ctx) error {
+		subject, _ := c.Locals(accountSubjectKey{}).(string)
+		if adminID == "" || subject != adminID {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "admin access required"})
+		}
+		return c.Next()
+	}
 }
 
 type AccountHandler struct {
@@ -109,4 +121,56 @@ func (h AccountHandler) ResolveURL(c fiber.Ctx) error {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "cannot connect to database"})
 	}
 	return c.Redirect().Status(fiber.StatusMovedPermanently).To(target)
+}
+
+func (h AccountHandler) ModerationLinks(c fiber.Ctx) error {
+	var cursor int64
+	if value := c.Query("before"); value != "" {
+		var err error
+		cursor, err = strconv.ParseInt(value, 10, 64)
+		if err != nil || cursor <= 0 {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid cursor"})
+		}
+	}
+	status := c.Query("status")
+	if status != "" && status != "active" && status != "blocked" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid status"})
+	}
+	query := strings.TrimSpace(c.Query("q"))
+	if len(query) > 256 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid query"})
+	}
+	ctx, cancel := context.WithTimeout(c.Context(), 8*time.Second)
+	defer cancel()
+	result, err := h.store.ModerationLinks(ctx, cursor, status, query)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Unable to connect to server"})
+	}
+	return c.JSON(result)
+}
+
+func (h AccountHandler) ModerateLink(c fiber.Ctx) error {
+	id, err := strconv.ParseInt(c.Params("id"), 10, 64)
+	if err != nil || id <= 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid link id"})
+	}
+	var blocked bool
+	switch c.Params("action") {
+	case "block":
+		blocked = true
+	case "restore":
+		blocked = false
+	default:
+		return c.SendStatus(fiber.StatusNotFound)
+	}
+	ctx, cancel := context.WithTimeout(c.Context(), 8*time.Second)
+	defer cancel()
+	err = h.store.SetBlocked(ctx, id, blocked)
+	if errors.Is(err, database.ErrLinkMissing) {
+		return c.SendStatus(fiber.StatusNotFound)
+	}
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Unable to connect to server"})
+	}
+	return c.SendStatus(fiber.StatusNoContent)
 }
