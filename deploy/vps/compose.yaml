@@ -1,0 +1,105 @@
+name: curly
+
+services:
+  preview:
+    profiles: [preview]
+    image: ${CURLY_IMAGE:-curly-vps:local}
+    environment:
+      APP_PORT: ":3000"
+      DB_ADDR: "preview-db:6379"
+      DOMAIN: "localhost:${CURLY_LOCAL_PORT:-13001}"
+    ports:
+      - "127.0.0.1:${CURLY_VPS_PORT:-18083}:3000"
+    depends_on:
+      - preview-db
+    networks: [preview]
+    restart: unless-stopped
+    mem_limit: 192m
+    cpus: 0.5
+
+  preview-db:
+    profiles: [preview]
+    image: redis:alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "64mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - preview-data:/data
+    networks: [preview]
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.25
+
+  api:
+    profiles: [public]
+    image: ${CURLY_IMAGE:-curly-vps:local}
+    command:
+      - sh
+      - -ec
+      - |
+        case "$$CLERK_PUBLISHABLE_KEY" in
+          pk_live_*) exec ./main ;;
+          *) echo "Public curly requires a live Clerk key" >&2; exit 1 ;;
+        esac
+    environment:
+      APP_PORT: ":3000"
+      DOMAIN: "${CURLY_DOMAIN:-go.curlz.xyz}"
+      CLERK_ORIGIN: "https://${CURLY_DOMAIN:-go.curlz.xyz}"
+      CLERK_PUBLISHABLE_KEY: "${CLERK_PUBLISHABLE_KEY:-required}"
+      DATABASE_URL: "${DATABASE_URL:-}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/_curlz/health"]
+      interval: 15s
+      timeout: 4s
+      retries: 5
+    networks: [edge, database]
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.75
+
+  postgres:
+    profiles: [public]
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: curly
+      POSTGRES_USER: curly
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-}"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "curly", "-d", "curly"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [database]
+    restart: unless-stopped
+    mem_limit: 384m
+    cpus: 0.75
+
+  tunnel:
+    profiles: [public]
+    image: cloudflare/cloudflared:latest
+    command: ["tunnel", "--no-autoupdate", "run", "--token-file", "/run/secrets/tunnel_token"]
+    secrets: [tunnel_token]
+    depends_on:
+      api:
+        condition: service_healthy
+    networks: [edge]
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.5
+
+networks:
+  preview:
+  edge:
+  database:
+    internal: true
+
+volumes:
+  preview-data:
+  postgres-data:
+
+secrets:
+  tunnel_token:
+    file: ./tunnel.token

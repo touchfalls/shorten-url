@@ -2,3 +2,4 @@ data/
 .env
 web/node_modules/
 web/dist/
+deploy/vps/tunnel.token

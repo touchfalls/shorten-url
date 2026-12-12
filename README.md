@@ -121,6 +121,18 @@ Clerk хранит аккаунты. В PostgreSQL сохраняются иде
 
 ## Деплой на go.curlz.xyz
 
+### VPS с уже работающим веб-сервером
+
+Compose-файл для VPS лежит в [`deploy/vps/compose.yaml`](deploy/vps/compose.yaml). Он запускает отдельный проект `curly`. Для установки загрузите собранный образ приложения на сервер и сохраните Compose-файл в каталоге `/opt/curly` с правами `0700`. Укажите тег загруженного образа как `CURLY_IMAGE` в корневом `.env` этого каталога с правами `0600`.
+
+- Для просмотра через SSH запустите в `/opt/curly` команду `docker compose --profile preview up -d`. Приложение на VPS доступно на `127.0.0.1:18083`. Подключите SSH-перенаправление `-L 127.0.0.1:13001:127.0.0.1:18083` и откройте `http://localhost:13001`.
+- Для публикации создайте отдельный Cloudflare Tunnel с маршрутом `go.curlz.xyz` на `http://api:3000`. Сохраните его токен в `/opt/curly/tunnel.token`. Каталог с правами `0700` закрывает доступ с хоста, а файл с правами `0444` позволяет контейнеру прочитать примонтированный токен.
+- Добавьте в `.env` ключ `CLERK_PUBLISHABLE_KEY` из production-окружения Clerk с входом по коду из письма, случайный `POSTGRES_PASSWORD` для локального PostgreSQL и `DATABASE_URL` вида `postgres://curly:ПАРОЛЬ@postgres:5432/curly?sslmode=disable`. Если пароль содержит спецсимволы, закодируйте их в URL. Запустите `docker compose --profile public up -d`. PostgreSQL хранит данные в отдельном томе `curly_postgres-data`.
+
+Cloudflare Tunnel подключается к VPS исходящим соединением. Публичный профиль не занимает порты Nginx и не публикует PostgreSQL. [Настройка Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/get-started/), [Настройка Clerk](https://clerk.com/docs/guides/development/deployment/production)
+
+### Render
+
 1. Создайте проект Neon Free рядом с регионом хостинга. Возьмите строку подключения к PostgreSQL с TLS и укажите `sslmode=verify-full` в её параметрах. Это секрет `DATABASE_URL`.
 2. Создайте production-окружение Clerk для `go.curlz.xyz`. В настройках входа оставьте email и проверку кодом. В Cloudflare добавьте записи из раздела Domains в Clerk. Возьмите публичный ключ `CLERK_PUBLISHABLE_KEY` с префиксом `pk_live_`.
 3. Импортируйте `render.yaml` в Render как Blueprint из ветки `deploy/curlz`. Заполните `DATABASE_URL` и `CLERK_PUBLISHABLE_KEY` в настройках сервиса.
